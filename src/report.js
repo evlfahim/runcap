@@ -102,10 +102,10 @@ export function remainingPlanDemand(events) {
  * Wall-clock duration of a run window in ms, from event timestamps.
  * Returns null when the window has no usable timestamps.
  */
-export function windowDurationMs(window) {
-  if (!window || window.length === 0) return null;
-  const t0 = Date.parse(window[0].ts);
-  const t1 = Date.parse(window[window.length - 1].ts);
+export function windowDurationMs(events) {
+  if (!events || events.length === 0) return null;
+  const t0 = Date.parse(events[0].ts);
+  const t1 = Date.parse(events[events.length - 1].ts);
   if (Number.isNaN(t0) || Number.isNaN(t1)) return null;
   return Math.max(0, t1 - t0);
 }
