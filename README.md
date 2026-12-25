@@ -298,6 +298,68 @@ budget profile "default":
   toolCalls: spent 0 / cap 50 (remaining 50)
 ```
 
+## Plugin API
+
+The engine is a library, not just a CLI. [`src/api.js`](src/api.js) is the
+single **versioned public surface** (`API_VERSION`, frozen `API_SURFACE` list,
+asserted by `test/api.test.js`), and [`docs/plugin-api.md`](docs/plugin-api.md)
+documents it in full. Nothing reachable from `src/api.js` touches
+`process.stdout`, `process.argv`, `readline`, `document` or `window` — a test
+scans every module in `src/` and fails if one appears — so the same engine
+powers the CLI, CI jobs and an editor extension.
+
+The surface covers the whole run lifecycle:
+
+| function | what it does |
+|---|---|
+| `createLedger({ dir })` | open the append-only JSONL ledger (torn-line recovery, snapshot compaction) |
+| `loadBudget({ dir, profile })` | load the five-dimension budget from `runcap.json` |
+| `preflight(step, remaining)` | pure admission gate: `admit` \| `trim` \| `refuse`, with a reason |
+| `createReserver({ budget })` | two-phase spend: `hold` → `commit` → `release` with TTL expiry |
+| `createCheckpoint({ ledger })` | step cursor + tool calls keyed by an idempotency hash |
+| `createEngine(...)` / `engine.run()` | the plan → step → verify → checkpoint loop |
+| `engine.requestKill({ forced })` | graceful kill at the next checkpoint boundary, or forced |
+| `createWorkspace(...)` / `renderDiff(d)` | before/after snapshots, per-file diff, blast-radius gate |
+| `handoffCommand({ dir })` | write `HANDOFF.md` (idempotent) |
+| `statusCommand({ dir })` | exit reason, usage, burn rate, ETA and recommended `--cap-at` |
+
+Every CLI subcommand is also exported as a DOM-free command function
+(`initCommand`, `runCommand`, `killCommand`, `statusCommand`, `budgetCommand`,
+`diffCommand`, `replayCommand`, `handoffCommand`) returning
+`{ payload, text }`: `payload` is JSON-safe (unlimited dimensions use the `-1`
+sentinel, never `Infinity`) and `text` is the human rendering. `bin/runcap.js`
+is the only file that touches the terminal; an extension renders the same
+payloads in a webview.
+
+### Wrapping runcap as a VS Code extension
+
+The extension is a thin wrapper — it owns the UI, runcap owns the work. Two
+options, both documented in [docs/plugin-api.md](docs/plugin-api.md):
+
+- **Spawn the CLI** — `runcap <cmd> --json` per command; every subcommand
+  already prints machine-readable JSON, so the extension never parses human
+  text.
+- **Call `src/api.js` in-process** — bundle it with esbuild into the extension
+  host and call `statusCommand` / `runCommand` / `handoffCommand` directly.
+
+Suggested mapping: `runcap: Init/Run/Resume/Kill/Status/Budget/Diff/Replay/Handoff`
+command-palette entries to the matching command functions; render
+`status.payload.projection` (burn rate, binding dimension, ETA, recommended
+`--cap-at`) as a tree view and `diffCommand().payload.diff` as a file tree;
+surface `payload.lastExitReason` (`done | capped | killed | refused |
+verify-failed`) in the status bar.
+
+```js
+import { statusCommand, runCommand } from './src/api.js';
+
+const status = statusCommand({ dir: '/repo' });
+status.payload.projection.bindingDimension;  // which cap binds first
+status.payload.projection.recommendedCapAt;  // suggested --cap-at per dimension
+
+const run = await runCommand({ dir: '/repo', steps: 3, tokens: 400 });
+run.payload.reason;                          // 'capped' | 'done' | 'killed' | ...
+```
+
 ## Demo
 
 `npm run demo` runs a scripted three-step task end to end in a throwaway
