@@ -102,6 +102,31 @@ ck.resume();                                             // cursor at index 1
 ck.runTool('write', { path: 'a.txt' }, () => doWrite()); // replayed, not run
 ```
 
+## Workspace
+
+`src/workspace.js` (exposed as `createWorkspace`, `renderDiff`, `matchGlob`
+and `globToRegExp` from `src/api.js`) tracks what a run touched:
+
+- **Snapshots** — `ws.snapshot()` records every file under the root (skipping
+  `.git`, `node_modules` and dot-dirs) with byte size and a sha256 content
+  hash.
+- **Diff** — `ws.diff(before)` classifies each file as added / modified /
+  deleted with byte deltas; `renderDiff(diff)` renders a stable text summary
+  (`4 files changed (2 added, 1 modified, 1 deleted)` plus per-file lines).
+- **Blast radius** — `ws.enforce(diff)` checks the diff against per-glob
+  `allow`/`deny` patterns, `maxFiles` and `maxBytesPerFile`, returning
+  `admit | trim | refuse` with human-readable violations.
+
+```js
+import { createWorkspace, renderDiff } from './src/api.js';
+const ws = createWorkspace({ root: '.', allow: ['src/**'], maxFiles: 20 });
+const before = ws.snapshot();
+// ... the run mutates files ...
+const d = ws.diff(before);
+const v = ws.enforce(d); // { verdict: 'admit', violations: [] }
+console.log(renderDiff(d));
+```
+
 ## Run
 
 ```sh
@@ -118,5 +143,6 @@ node bin/runcap.js --help
 - `src/budget.js` — five-dimension budgets, runcap.json profiles, preflight gate
 - `src/reserve.js` — two-phase hold → commit → release with TTL expiry
 - `src/checkpoint.js` — step cursor + idempotent tool-call replay
+- `src/workspace.js` — file snapshots, diff classification, blast-radius gate
 - `test/` — node:test suite
 - `.runcap/` — per-repo data directory (gitignored)

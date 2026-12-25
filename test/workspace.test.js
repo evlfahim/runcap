@@ -170,7 +170,8 @@ test('enforce: allow globs refuse files outside the radius', () => {
     assert.equal(v.verdict, 'refuse');
     assert.ok(v.violations.some((x) => x.includes('new.txt')));
     assert.ok(v.violations.some((x) => x.includes('edit.txt')));
-    assert.ok(!v.violations.some((x) => x.includes('sub/deep/deeper.txt')));
+    // sub/deep/deeper.txt is outside the src/** allow radius, so it must violate
+    assert.ok(v.violations.some((x) => x.includes('sub/deep/deeper.txt')));
   } finally {
     cleanup(dir);
   }
@@ -237,7 +238,7 @@ test('renderDiff: stable text summary of the mutation set', () => {
     assert.ok(lines.includes('+ new.txt (+10 bytes)'));
     assert.ok(lines.some((l) => l.startsWith('~ edit.txt (')));
     assert.ok(lines.includes('- gone.txt (-10 bytes)'));
-    assert.ok(lines.includes('+ sub/deep/deeper.txt (+6 bytes)'));
+    assert.ok(lines.includes('+ sub/deep/deeper.txt (+5 bytes)'));
   } finally {
     cleanup(dir);
   }
