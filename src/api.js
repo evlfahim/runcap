@@ -24,6 +24,12 @@ export { createReserver } from './reserve.js';
 export { createCheckpoint, idempotencyKey } from './checkpoint.js';
 export { createWorkspace, renderDiff, matchGlob, globToRegExp } from './workspace.js';
 export { createEngine, EXIT_REASONS } from './engine.js';
+export {
+  createFakeProvider,
+  createHttpProvider,
+  createTokenizerEstimator,
+  heuristicTokens,
+} from './provider.js';
 
 export function version() {
   return '0.1.0';

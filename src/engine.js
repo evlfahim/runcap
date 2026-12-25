@@ -58,8 +58,8 @@ function isZeroUsage(u) {
  * @param {object} opts.reserver    reserver handle (createReserver)
  * @param {object} [opts.workspace] workspace handle (createWorkspace); when
  *                                  given, the run result carries a diff
- * @param {object} opts.model       { plan() -> Step[], step(step, ctx) -> { result, usage } }
- * @param {object} [opts.verify]    (step, result) -> boolean | { ok, detail }
+ * @param {object} opts.model       { plan() -> Step[] | Promise<Step[]>, step(step, ctx) -> { result, usage } | Promise<...> }
+ * @param {object} [opts.verify]    (step, result) -> boolean | { ok, detail } (sync or async)
  * @param {() => number} [opts.now] clock injection for tests (default Date.now)
  */
 export function createEngine({
@@ -142,12 +142,14 @@ export function createEngine({
    * Run the plan. Returns the run result:
    *   { reason, completed, remaining, budget, diff }
    */
-  function run() {
+  async function run() {
     seedUsageFromLedger();
     const before = workspace ? workspace.snapshot() : null;
     ledger.append('run_start', { at: new Date(now()).toISOString() });
 
-    const plan = model.plan();
+    // The plan may be sync (array) or async (Promise) — providers that talk
+    // to a remote model are async, the offline fake is sync.
+    const plan = await model.plan();
     if (!Array.isArray(plan)) {
       throw new Error('engine: model.plan() must return an array of steps');
     }
@@ -208,12 +210,13 @@ export function createEngine({
 
       // 3. Step: execute the model hook with the tool hook in ctx.
       const t0 = now();
-      const out = model.step(step, {
-        index: i,
-        runTool,
-        remaining: budget.remaining(),
-        preflight: pf,
-      }) ?? {};
+      const out =
+        (await model.step(step, {
+          index: i,
+          runTool,
+          remaining: budget.remaining(),
+          preflight: pf,
+        })) ?? {};
       const elapsed = now() - t0;
 
       // 4. Commit: settle the hold, clamped to the held demand. Wall-clock
@@ -231,7 +234,7 @@ export function createEngine({
 
       // 5. Verify: a step only checkpoints as done if the gate passes.
       if (verify) {
-        const v = verify(step, out.result);
+        const v = await verify(step, out.result);
         const ok = typeof v === 'boolean' ? v : v?.ok !== false;
         if (!ok) {
           reason = 'verify-failed';

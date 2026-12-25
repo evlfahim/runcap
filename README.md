@@ -127,6 +127,27 @@ const v = ws.enforce(d); // { verdict: 'admit', violations: [] }
 console.log(renderDiff(d));
 ```
 
+## Providers
+
+Model adapters behind one interface (`plan()` / `step(step, ctx)` — the engine
+awaits both, so providers may be sync or async):
+
+```js
+import { createFakeProvider, createHttpProvider, createTokenizerEstimator } from 'runcap';
+
+// Offline, deterministic — zero I/O, fixed demand per step.
+const fake = createFakeProvider({ steps: 3, perStep: { tokens: 400 } });
+
+// HTTP — POSTs { path, body } JSON to a base URL (Node 18+ fetch).
+const http = createHttpProvider({ baseUrl: 'http://127.0.0.1:8123' });
+
+// Tokenizer-optional estimator: injected tokenizer wins, otherwise a
+// chars-per-token heuristic that calibrate() fits against real counts.
+const est = createTokenizerEstimator({ charsPerToken: 4 });
+est.calibrate([{ text: 'real sample', tokens: 12 }]); // learns the factor
+est.estimate('some text'); // { tokens, method: 'heuristic' }
+```
+
 ## Run
 
 ```sh
@@ -144,5 +165,7 @@ node bin/runcap.js --help
 - `src/reserve.js` — two-phase hold → commit → release with TTL expiry
 - `src/checkpoint.js` — step cursor + idempotent tool-call replay
 - `src/workspace.js` — file snapshots, diff classification, blast-radius gate
+- `src/engine.js` — plan → preflight → hold → step → commit → verify → checkpoint loop
+- `src/provider.js` — fake / HTTP model providers + tokenizer-optional estimator
 - `test/` — node:test suite
 - `.runcap/` — per-repo data directory (gitignored)

@@ -79,12 +79,12 @@ test('EXIT_REASONS is the structured enum', () => {
   assert.deepEqual(EXIT_REASONS, ['done', 'capped', 'killed', 'refused', 'verify-failed']);
 });
 
-test('engine: all steps complete → reason done, every step checkpointed', () => {
+test('engine: all steps complete → reason done, every step checkpointed', async () => {
   const { engine, checkpoint } = wire({
     caps: { tokens: 1200 },
     model: fakeModel({ steps: 3 }).model,
   });
-  const result = engine.run();
+  const result = await engine.run();
   assert.equal(result.reason, 'done');
   assert.equal(result.completed.length, 3);
   assert.deepEqual(result.completed.map((c) => c.id), ['step-0', 'step-1', 'step-2']);
@@ -95,7 +95,7 @@ test('engine: all steps complete → reason done, every step checkpointed', () =
   assert.ok(cur.isDone('step-0') && cur.isDone('step-2'));
 });
 
-test('engine: deterministic fake model stops with reason capped mid-run', () => {
+test('engine: deterministic fake model stops with reason capped mid-run', async () => {
   // 3 steps × 400 tokens against a 900-token cap: step-0 and step-1 fit
   // (800 spent), step-2 needs 400 with only 100 left → preflight trims it
   // to 100, the trimmed step executes and checkpoints, then the run stops
@@ -104,7 +104,7 @@ test('engine: deterministic fake model stops with reason capped mid-run', () => 
     caps: { tokens: 900 },
     model: fakeModel({ steps: 3, perStep: { tokens: 400 } }).model,
   });
-  const result = engine.run();
+  const result = await engine.run();
   assert.equal(result.reason, 'capped');
   assert.equal(result.completed.length, 3);
   assert.equal(result.completed[2].id, 'step-2');
@@ -116,7 +116,7 @@ test('engine: deterministic fake model stops with reason capped mid-run', () => 
   assert.equal(result.budget.remaining.tokens, 0);
 });
 
-test('engine: full plan→step→verify→checkpoint loop stops with reason capped', () => {
+test('engine: full plan→step→verify→checkpoint loop stops with reason capped', async () => {
   // The required scenario: a deterministic fake model produces 3 steps each
   // costing 400 tokens against a 900-token cap. step-0 and step-1 pass the
   // verify gate and checkpoint; step-2 is trimmed to the remaining 100
@@ -126,7 +126,7 @@ test('engine: full plan→step→verify→checkpoint loop stops with reason capp
     model: fakeModel({ steps: 3, perStep: { tokens: 400 } }).model,
     verify: (step, result) => result.ok === true && result.step === step.id,
   });
-  const result = engine.run();
+  const result = await engine.run();
 
   // Exit reason and trim detail.
   assert.equal(result.reason, 'capped');
@@ -155,7 +155,7 @@ test('engine: full plan→step→verify→checkpoint loop stops with reason capp
   assert.equal(cur.lastIndex, 2);
 });
 
-test('engine: hard stop at a cap boundary — a dimension hits zero with steps left', () => {
+test('engine: hard stop at a cap boundary — a dimension hits zero with steps left', async () => {
   // 3 steps × 450 tokens against a 900-token cap: step-0 and step-1 spend
   // the whole cap, so the run must stop right after step-1 with reason
   // capped (a dimension hit zero with steps remaining).
@@ -163,25 +163,25 @@ test('engine: hard stop at a cap boundary — a dimension hits zero with steps l
     caps: { tokens: 900 },
     model: fakeModel({ steps: 3, perStep: { tokens: 450 } }).model,
   });
-  const result = engine.run();
+  const result = await engine.run();
   assert.equal(result.reason, 'capped');
   assert.equal(result.completed.length, 2);
   assert.equal(result.remainingSteps, 1);
   assert.deepEqual(result.detail.exhausted, [{ dim: 'tokens', cap: 900 }]);
 });
 
-test('engine: preflight refuse → reason refused (trim disabled)', () => {
+test('engine: preflight refuse → reason refused (trim disabled)', async () => {
   // Step demands 5000 tokens with trim:false against a 1000 cap.
   const model = fakeModel({ steps: 1 }).model;
   model.plan = () => [{ id: 'big', demand: { tokens: 5000, trim: false } }];
   const { engine } = wire({ caps: { tokens: 1000 }, model });
-  const result = engine.run();
+  const result = await engine.run();
   assert.equal(result.reason, 'refused');
   assert.equal(result.completed.length, 0);
   assert.match(result.detail.preflight, /trim is disabled/);
 });
 
-test('engine: trim verdict runs the step with the clamped demand', () => {
+test('engine: trim verdict runs the step with the clamped demand', async () => {
   // Step demands 5000 tokens against a 1000 cap → preflight trims to 1000.
   // The trimmed step executes and checkpoints, then the run stops with
   // reason 'capped' (trim policy option b).
@@ -191,20 +191,20 @@ test('engine: trim verdict runs the step with the clamped demand', () => {
   // (trimmed) demand of 1000.
   model.step = (step) => ({ result: { ok: true, step: step.id }, usage: { tokens: 5000 } });
   const w = wire({ caps: { tokens: 1000 }, model });
-  const result = w.engine.run();
+  const result = await w.engine.run();
   assert.equal(result.reason, 'capped');
   assert.equal(result.completed.length, 1);
   assert.equal(result.completed[0].id, 'big');
   assert.equal(result.budget.usage.tokens, 1000); // clamped to the cap, not 5000
 });
 
-test('engine: verify gate fails → reason verify-failed, step not checkpointed', () => {
+test('engine: verify gate fails → reason verify-failed, step not checkpointed', async () => {
   const { engine, checkpoint } = wire({
     caps: { tokens: 1000 },
     model: fakeModel({ steps: 2 }).model,
     verify: (step, result) => step.id !== 'step-1',
   });
-  const result = engine.run();
+  const result = await engine.run();
   assert.equal(result.reason, 'verify-failed');
   assert.equal(result.completed.length, 1);
   assert.equal(result.detail.step, 'step-1');
@@ -213,18 +213,18 @@ test('engine: verify gate fails → reason verify-failed, step not checkpointed'
   assert.ok(!cur.isDone('step-1')); // unverified work never accumulates
 });
 
-test('engine: verify gate with { ok, detail } object', () => {
+test('engine: verify gate with { ok, detail } object', async () => {
   const { engine } = wire({
     caps: { tokens: 1000 },
     model: fakeModel({ steps: 1 }).model,
     verify: () => ({ ok: false, detail: 'acceptance command exited 1' }),
   });
-  const result = engine.run();
+  const result = await engine.run();
   assert.equal(result.reason, 'verify-failed');
   assert.equal(result.detail.verify, 'acceptance command exited 1');
 });
 
-test('engine: graceful kill drains to the next checkpoint boundary', () => {
+test('engine: graceful kill drains to the next checkpoint boundary', async () => {
   const model = fakeModel({ steps: 3 }).model;
   let engineRef = null; // the engine that actually runs; set right after wiring
   const wrapped = {
@@ -237,7 +237,7 @@ test('engine: graceful kill drains to the next checkpoint boundary', () => {
   };
   const w = wire({ caps: { tokens: 1000 }, model: wrapped });
   engineRef = w.engine;
-  const result = w.engine.run();
+  const result = await w.engine.run();
   assert.equal(result.reason, 'killed');
   assert.equal(result.completed.length, 1); // step-0 checkpointed before the kill
   assert.equal(result.detail.atStep, 'step-1');
@@ -245,7 +245,7 @@ test('engine: graceful kill drains to the next checkpoint boundary', () => {
   assert.ok(w.engine.isKillRequested());
 });
 
-test('engine: resume skips checkpointed steps and replays tool calls', () => {
+test('engine: resume skips checkpointed steps and replays tool calls', async () => {
   const dir = makeTempDir();
   const root = makeTempDir();
   writeFileSync(join(root, 'seed.txt'), 'seed\n');
@@ -256,7 +256,7 @@ test('engine: resume skips checkpointed steps and replays tool calls', () => {
 
   const fake = fakeModel({ steps: 3, perStep: { tokens: 400 }, writeFiles: true, root });
   const engine = createEngine({ budget, ledger, checkpoint, reserver, model: fake.model });
-  const first = engine.run();
+  const first = await engine.run();
   assert.equal(first.reason, 'capped');
   assert.equal(first.completed.length, 3); // step-2 ran trimmed, then capped
   const filesAfterFirst = fake.toolRuns();
@@ -267,7 +267,7 @@ test('engine: resume skips checkpointed steps and replays tool calls', () => {
   const reserver2 = createReserver({ budget: budget2 });
   const checkpoint2 = createCheckpoint({ ledger });
   const engine2 = createEngine({ budget: budget2, ledger, checkpoint: checkpoint2, reserver: reserver2, model: fake.model });
-  const second = engine2.run();
+  const second = await engine2.run();
   assert.equal(second.reason, 'done');
   assert.equal(second.completed.length, 3);
   assert.ok(second.completed.every((c) => c.resumed));
@@ -276,7 +276,7 @@ test('engine: resume skips checkpointed steps and replays tool calls', () => {
   assert.equal(second.budget.usage.tokens, 1100);
 });
 
-test('engine: workspace diff is attached to the run result', () => {
+test('engine: workspace diff is attached to the run result', async () => {
   const dir = makeTempDir();
   const root = makeTempDir();
   const ledger = createLedger({ dir: join(dir, '.runcap') });
@@ -286,19 +286,19 @@ test('engine: workspace diff is attached to the run result', () => {
   const workspace = createWorkspace({ root });
   const fake = fakeModel({ steps: 1, writeFiles: true, root });
   const engine = createEngine({ budget, ledger, checkpoint, reserver, workspace, model: fake.model });
-  const result = engine.run();
+  const result = await engine.run();
   assert.equal(result.reason, 'done');
   assert.ok(result.diff);
   assert.deepEqual(result.diff.totals.added, 1);
   assert.equal(result.diff.added[0].path, 'step-0.txt');
 });
 
-test('engine: ledger records run_start, usage, run_end events', () => {
+test('engine: ledger records run_start, usage, run_end events', async () => {
   const { engine, ledger } = wire({
     caps: { tokens: 800 },
     model: fakeModel({ steps: 2 }).model,
   });
-  engine.run();
+  await engine.run();
   const { events } = ledger.read();
   const types = events.map((e) => e.type);
   assert.equal(types[0], 'run_start');
