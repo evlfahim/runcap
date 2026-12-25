@@ -12,7 +12,50 @@ preflight admission control, two-phase spend reservation, checkpointed
 resumable runs, kill semantics, workspace diff + hand-back, fake/HTTP model
 providers, and the full CLI (`init`, `run`, `resume`, `kill`, `handoff`,
 `diff`, `status`, `budget`, `replay`) with `--json` on every command.
-128/128 tests pass via `npm test`.
+159/159 tests pass via `npm test`.
+
+## Install
+
+Requires Node 18+ and nothing else — zero runtime dependencies.
+
+```sh
+git clone <this repo> && cd runcap
+npm install            # no-op: there are no runtime dependencies
+npm test               # 159 tests, all offline
+```
+
+Or install it as a CLI from a checkout:
+
+```sh
+npm link               # exposes `runcap` on your PATH
+runcap --version
+```
+
+Or consume it as a library: `import { ... } from 'runcap'` resolves to
+[`src/api.js`](src/api.js), the versioned public surface (see
+[Plugin API](#plugin-api)).
+
+## 60-second quickstart
+
+From any directory:
+
+```sh
+node bin/runcap.js init --preset cheap   # 1. scaffold runcap.json with a cheap profile
+node bin/runcap.js run --steps 3 --tokens 400 --write-files
+                                         # 2. run a 3-step task against the cap;
+                                         #    the third step gets trimmed and the
+                                         #    run exits with reason `capped`
+node bin/runcap.js status                # 3. exit reason, completed steps, usage,
+                                         #    burn rate, ETA, recommended --cap-at
+node bin/runcap.js handoff               # 4. write HANDOFF.md: diff stat, budget
+                                         #    spent vs capped, done vs remaining
+node bin/runcap.js diff                  # 5. diff of everything the run touched
+```
+
+Every command accepts `--json` for machine-readable output, and `--dir/-C`
+to point at another repo. Prefer a guided tour? `npm run demo` runs the
+whole capped → resumed → handed-back flow in a temp directory (see
+[Demo](#demo)).
 
 ## Budgets
 
@@ -198,6 +241,62 @@ node bin/runcap.js replay                    # recorded tool calls (idempotency-
 
 Global flags: `--json`, `--dir/-C <d>`, `--profile <p>`, `--preset <p>` (init),
 `--steps <n>`, `--tokens <n>`, `--write-files`, `--force`.
+
+### Exit reasons
+
+Every run ends with exactly one structured exit reason, reported by
+`runcap status`, `runcap run` and the `run_end` ledger event:
+
+| reason | when it happens | what a resume does |
+|---|---|---|
+| `done` | every planned step completed and verified | nothing to do — the plan is finished |
+| `capped` | a budget dimension was exhausted: the step was trimmed to the remaining headroom, executed, and the run stopped at the cap boundary | raise the cap (edit the profile or `--cap-at`) and resume; checkpointed steps are skipped |
+| `killed` | `runcap kill` (graceful: drains to the next checkpoint boundary) or `runcap kill --force` (forced: the in-flight step is abandoned, hold released, usage not committed) | graceful: resumes at the unconsumed step; forced: re-executes the abandoned step from scratch |
+| `refused` | preflight refused the next step outright — a dimension was already exhausted or trimming is disabled | free up budget (or disable the refusal) before resuming |
+| `verify-failed` | the step's acceptance gate failed, so it never checkpointed as done | fix the underlying issue and resume; the failed step re-runs |
+
+### Resume / kill / handoff walkthrough
+
+A complete lifecycle in one sitting (each command prints the same payload
+with `--json`):
+
+```sh
+# 1. Set a cap that will bind mid-run: 3 steps × 400 tokens against 900.
+node bin/runcap.js init --force
+node bin/runcap.js run --steps 3 --tokens 400 --write-files
+#    steps 1–2 checkpoint; step 3 is trimmed to the remaining 100 tokens
+#    and the run exits with reason `capped`.
+
+# 2. Inspect the run: exit reason, completed steps, usage, burn rate,
+#    projected overrun, ETA and a recommended --cap-at per dimension.
+node bin/runcap.js status
+
+# 3. Kill semantics — either works before or during a run:
+#    graceful kill drains to the next checkpoint boundary (the in-flight
+#    step finishes and checkpoints, then the run exits `killed`);
+#    `kill --force` abandons the in-flight step mid-run (its hold is
+#    released, its usage is NOT committed, and a resume re-executes it).
+node bin/runcap.js kill
+node bin/runcap.js kill --force
+
+# 4. Resume: raise the cap, then resume. Checkpointed steps are skipped and
+#    recorded tool calls are replayed by idempotency hash — the write tool
+#    runs exactly once per step, never twice.
+node bin/runcap.js run --tokens 1000        # or edit the profile in runcap.json
+node bin/runcap.js resume
+
+# 5. Hand back: HANDOFF.md carries the diff stat, per-file summary, budget
+#    spent vs capped, completed vs remaining work, and open questions.
+#    Re-running it is idempotent (byte-identical output).
+node bin/runcap.js handoff
+
+# 6. See everything the run touched: per-file added/modified/deleted with
+#    byte deltas, gated by the blast-radius rules in runcap.json.
+node bin/runcap.js diff
+```
+
+The same flow is scripted end to end in [`examples/demo.js`](examples/demo.js)
+(`npm run demo`), which asserts each phase and exits 0.
 
 ### runcap.json and presets
 
