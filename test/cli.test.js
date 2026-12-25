@@ -204,13 +204,47 @@ test('handoff writes HANDOFF.md and is idempotent', () =>
     const first = readFileSync(join(dir, 'HANDOFF.md'), 'utf8');
     assert.match(first, /^# HANDOFF/);
     assert.match(first, /## Exit/);
+    assert.match(first, /## Work/);
+    assert.match(first, /### Completed/);
+    assert.match(first, /### Remaining/);
+    assert.match(first, /- \[x\] step-0/);
     assert.match(first, /## Budget/);
-    assert.match(first, /## Diff/);
-    assert.match(first, /step-0\.txt/);
+    assert.match(first, /## Diff stat/);
+    assert.match(first, /2 files changed \(2 added, 0 modified, 0 deleted\)/);
+    assert.match(first, /## Per-file summary/);
+    assert.match(first, /\| step-0\.txt \| added \|/);
+    assert.match(first, /## Open questions/);
+    // JSON payload carries the structured hand-off data.
+    assert.deepEqual(j.completed, ['step-0', 'step-1']);
+    assert.deepEqual(j.remaining, []);
+    assert.equal(j.diffStat.files, 2);
+    assert.equal(j.diffStat.added, 2);
     // Re-running is idempotent: same content, same byte count.
     const j2 = runJson(['handoff'], dir);
     assert.equal(j2.bytes, j.bytes);
     assert.equal(readFileSync(join(dir, 'HANDOFF.md'), 'utf8'), first);
+  }));
+
+test('handoff reports remaining work and cap-driven open questions', () =>
+  withProject((dir) => {
+    run(['init'], dir);
+    // Tight cap: 900 tokens, 3 steps × 400 → the run ends capped with one
+    // step left over.
+    const cfg = JSON.parse(readFileSync(join(dir, 'runcap.json'), 'utf8'));
+    cfg.profiles.default.tokens = 900;
+    writeFileSync(join(dir, 'runcap.json'), `${JSON.stringify(cfg, null, 2)}\n`);
+    run(['run', '--steps', '3', '--tokens', '400'], dir);
+    const j = runJson(['handoff'], dir);
+    assert.equal(j.exitReason, 'capped');
+    assert.ok(j.remaining.length >= 1, 'handoff must list remaining steps');
+    const md = readFileSync(join(dir, 'HANDOFF.md'), 'utf8');
+    assert.match(md, /## Open questions/);
+    assert.match(md, /ended capped/);
+    assert.match(md, /planned step\(s\) did not run/);
+    // Idempotent even with remaining work.
+    const j2 = runJson(['handoff'], dir);
+    assert.equal(j2.bytes, j.bytes);
+    assert.equal(readFileSync(join(dir, 'HANDOFF.md'), 'utf8'), md);
   }));
 
 test('every subcommand accepts --json and prints parseable JSON', () =>

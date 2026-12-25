@@ -176,6 +176,21 @@ node bin/runcap.js replay                    # recorded tool calls (idempotency-
 Global flags: `--json`, `--dir/-C <d>`, `--profile <p>`, `--steps <n>`,
 `--tokens <n>`, `--write-files`, `--force`.
 
+### HANDOFF.md
+
+`runcap handoff` writes a `HANDOFF.md` in the project directory and is
+idempotent — re-running it produces byte-identical output. It contains:
+
+- **Exit** — the structured exit reason (done | capped | killed | refused | verify-failed) and detail
+- **Work** — completed steps (`- [x]`) vs remaining planned steps (`- [ ]`); a step the run stopped on (trimmed/capped) counts as remaining
+- **Budget (spent vs capped)** — a per-dimension table of spent / cap / remaining
+- **Diff stat** — files changed, added/modified/deleted counts, byte deltas
+- **Per-file summary** — a table of every touched file with its status and byte delta
+- **Open questions** — derived from the exit reason and unfinished work
+
+With `--json` it also returns `{ completed, remaining, diffStat, exitReason }`
+for editors and CI.
+
 ## Layout
 
 - `bin/runcap.js` — CLI entry point (init, run, resume, kill, handoff, diff, status, budget, replay)

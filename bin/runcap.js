@@ -210,14 +210,18 @@ function buildRun(ctx, flags) {
     root: ctx.dir,
   });
   const engine = createEngine({ budget, ledger, checkpoint, reserver, workspace, model });
-  return { budget, ledger, checkpoint, reserver, workspace, engine };
+  return { budget, ledger, checkpoint, reserver, workspace, engine, model };
 }
 
 async function cmdRun(ctx, flags) {
-  const { ledger, workspace, engine } = buildRun(ctx, flags);
+  const { ledger, workspace, engine, model } = buildRun(ctx, flags);
   // Record the pre-run workspace snapshot so `runcap diff` and `handoff` can
   // render the diff of everything the run touched.
   ledger.append('workspace_before', workspace.snapshot());
+  // Record the plan so `runcap handoff` can report completed vs remaining
+  // work without re-running the model.
+  const plan = await model.plan();
+  ledger.append('plan', { steps: plan.map((s) => ({ id: s.id, demand: s.demand ?? {} })) });
   const result = await engine.run();
   emit(
     ctx,
@@ -377,6 +381,19 @@ function cmdHandoff(ctx, flags) {
     .map((e) => e.data.step);
   const usage = usageTotals(events);
 
+  // The plan (recorded by `runcap run`) drives completed vs remaining work.
+  const planEvents = events.filter((e) => e.type === 'plan');
+  const lastPlan = planEvents.length ? planEvents[planEvents.length - 1].data : null;
+  const plannedSteps = lastPlan ? lastPlan.steps.map((s) => s.id) : [];
+  const doneSet = new Set(completed);
+  // Remaining = planned steps not checkpointed, plus the step the last run
+  // stopped on when its detail names one (a trimmed/capped step is
+  // checkpointed but only partially executed, so it still needs a re-run).
+  const stopStep = lastRunEnd?.data?.detail?.step ?? null;
+  const remainingSteps = plannedSteps.filter(
+    (id) => !doneSet.has(id) || id === stopStep,
+  );
+
   let budget = null;
   try {
     budget = loadBudgetOr(ctx, flags).toJSON();
@@ -396,9 +413,30 @@ function cmdHandoff(ctx, flags) {
   lines.push('## Exit');
   lines.push('');
   lines.push(`- exit reason: ${lastRunEnd ? lastRunEnd.data.reason : 'none (no run recorded)'}`);
-  lines.push(`- completed steps: ${completed.length ? completed.join(', ') : 'none'}`);
   if (lastRunEnd?.data?.detail) {
     lines.push(`- detail: ${JSON.stringify(lastRunEnd.data.detail)}`);
+  }
+  lines.push('');
+  lines.push('## Work');
+  lines.push('');
+  lines.push('### Completed');
+  lines.push('');
+  if (completed.length) {
+    for (const id of completed) lines.push(`- [x] ${id}`);
+  } else {
+    lines.push('- (none)');
+  }
+  lines.push('');
+  lines.push('### Remaining');
+  lines.push('');
+  if (plannedSteps.length) {
+    if (remainingSteps.length) {
+      for (const id of remainingSteps) lines.push(`- [ ] ${id}`);
+    } else {
+      lines.push('- (none — every planned step completed)');
+    }
+  } else {
+    lines.push('- (no plan recorded — run `runcap run` first)');
   }
   lines.push('');
   lines.push('## Budget (spent vs capped)');
@@ -416,13 +454,57 @@ function cmdHandoff(ctx, flags) {
     for (const dim of DIMENSIONS) lines.push(`- ${dim}: ${usage[dim]}`);
   }
   lines.push('');
-  lines.push('## Diff');
+  lines.push('## Diff stat');
   lines.push('');
-  lines.push(diff ? renderDiff(diff) : '(no workspace snapshot recorded)');
+  if (diff) {
+    const t = diff.totals;
+    lines.push(
+      `${t.files} file${t.files === 1 ? '' : 's'} changed` +
+      ` (${t.added} added, ${t.modified} modified, ${t.deleted} deleted),` +
+      ` +${t.bytesAdded} / -${t.bytesDeleted} bytes (net ${t.netBytes >= 0 ? '+' : ''}${t.netBytes})`,
+    );
+  } else {
+    lines.push('(no workspace snapshot recorded)');
+  }
+  lines.push('');
+  lines.push('## Per-file summary');
+  lines.push('');
+  if (diff && diff.touched.length) {
+    lines.push('| file | status | bytes |');
+    lines.push('|---|---|---|');
+    for (const f of diff.added) lines.push(`| ${f.path} | added | +${f.bytes} |`);
+    for (const f of diff.modified) {
+      const sign = f.deltaBytes >= 0 ? '+' : '';
+      lines.push(`| ${f.path} | modified | ${sign}${f.deltaBytes} (${f.beforeBytes} -> ${f.afterBytes}) |`);
+    }
+    for (const f of diff.deleted) lines.push(`| ${f.path} | deleted | -${f.bytes} |`);
+  } else {
+    lines.push('(nothing touched)');
+  }
   lines.push('');
   lines.push('## Open questions');
   lines.push('');
-  lines.push('- (none recorded)');
+  const questions = [];
+  if (lastRunEnd && lastRunEnd.data.reason === 'capped') {
+    questions.push('the run ended capped — raise the cap or trim the plan before resuming');
+  }
+  if (lastRunEnd && lastRunEnd.data.reason === 'killed') {
+    questions.push('the run was killed mid-plan — resume to finish the remaining steps');
+  }
+  if (lastRunEnd && lastRunEnd.data.reason === 'refused') {
+    questions.push('a step was refused at preflight — check the budget profile in runcap.json');
+  }
+  if (lastRunEnd && lastRunEnd.data.reason === 'verify-failed') {
+    questions.push('a step failed its verify gate — fix the acceptance criteria and resume');
+  }
+  if (remainingSteps.length) {
+    questions.push(`${remainingSteps.length} planned step(s) did not run: ${remainingSteps.join(', ')}`);
+  }
+  if (questions.length) {
+    for (const q of questions) lines.push(`- ${q}`);
+  } else {
+    lines.push('- (none recorded)');
+  }
   lines.push('');
 
   const content = lines.join('\n');
@@ -430,7 +512,15 @@ function cmdHandoff(ctx, flags) {
   writeFileSync(path, content);
   emit(
     ctx,
-    { ok: true, path, bytes: Buffer.byteLength(content), exitReason: lastRunEnd?.data?.reason ?? null },
+    {
+      ok: true,
+      path,
+      bytes: Buffer.byteLength(content),
+      exitReason: lastRunEnd?.data?.reason ?? null,
+      completed,
+      remaining: remainingSteps,
+      diffStat: diff ? diff.totals : null,
+    },
     `wrote ${path} (${Buffer.byteLength(content)} bytes)`,
   );
   return 0;
