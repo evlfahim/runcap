@@ -29,3 +29,5 @@ __pycache__/
 .env.*
 !.env.example
 .DS_Store
+# runcap per-repo data directory
+.runcap/

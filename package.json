@@ -1,0 +1,24 @@
+{
+  "name": "runcap",
+  "version": "0.1.0",
+  "description": "Local-first agent run cap: reserve token/time/file/tool-call budgets before a call is made, checkpoint every step, and end a run by resuming, killing, or handing back a diff.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "src/api.js",
+  "bin": {
+    "runcap": "bin/runcap.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {},
+  "files": [
+    "bin/",
+    "src/",
+    "docs/",
+    "README.md"
+  ]
+}
