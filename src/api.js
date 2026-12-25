@@ -10,6 +10,13 @@
 export const API_VERSION = 1;
 
 export { createLedger } from './ledger.js';
+export {
+  createBudget,
+  loadBudget,
+  priceUsage,
+  preflight,
+  DIMENSIONS,
+} from './budget.js';
 
 export function version() {
   return '0.1.0';
