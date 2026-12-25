@@ -34,6 +34,13 @@ import {
   renderDiff,
   createEngine,
   createFakeProvider,
+  projectRun,
+  usageTotals,
+  lastRunWindow,
+  windowDurationMs,
+  remainingPlanDemand,
+  renderBudgetSummary,
+  formatDuration,
   DIMENSIONS,
 } from '../src/api.js';
 
@@ -263,16 +270,6 @@ function cmdKill(ctx, flags) {
 // status
 // ---------------------------------------------------------------------------
 
-function usageTotals(events) {
-  const totals = {};
-  for (const dim of DIMENSIONS) totals[dim] = 0;
-  for (const ev of events) {
-    if (ev.type !== 'usage') continue;
-    for (const dim of DIMENSIONS) totals[dim] += ev.data.usage?.[dim] ?? 0;
-  }
-  return totals;
-}
-
 function cmdStatus(ctx, flags) {
   const ledger = openLedger(ctx);
   const { events, lastSeq } = ledger.read();
@@ -285,12 +282,22 @@ function cmdStatus(ctx, flags) {
   const killForced = events.some((e) => e.type === 'kill_forced');
   // A forced kill is also a kill request.
   const anyKill = killRequested || killForced;
+
+  // Burn-rate projection over the last run window: burn rate per dimension,
+  // projected overrun, ETA and the recommended --cap-at for a resume.
   let budget = null;
   try {
-    budget = loadBudgetOr(ctx, flags).toJSON();
+    budget = loadBudgetOr(ctx, flags);
   } catch {
     budget = null; // no runcap.json yet — status still works
   }
+  const usage = usageTotals(events);
+  const window = lastRunWindow(events);
+  const durationMs = windowDurationMs(window);
+  const caps = budget ? budget.caps : Object.fromEntries(DIMENSIONS.map((d) => [d, Infinity]));
+  const remainingDemand = remainingPlanDemand(events);
+  const projection = projectRun({ events, caps, usage, durationMs, remainingDemand });
+
   const payload = {
     ok: true,
     lastSeq,
@@ -300,16 +307,32 @@ function cmdStatus(ctx, flags) {
     completedSteps,
     killRequested: anyKill,
     killForced,
-    usage: usageTotals(events),
-    budget,
+    usage,
+    budget: budget ? budget.toJSON() : null,
+    projection,
   };
-  emit(
-    ctx,
-    payload,
+
+  const lines = [
     `status: ${payload.runs} run(s), last exit: ${payload.lastExitReason ?? 'none'}, ` +
       `${completedSteps.length} checkpointed step(s), kill requested: ${anyKill}` +
       (killForced ? ' (forced)' : ''),
-  );
+  ];
+  if (projection.durationMs !== null && projection.durationMs > 0) {
+    lines.push(
+      `burn: ${DIMENSIONS.map((d) => `${d} ${projection.burnPerMs[d]}/ms`).join(', ')}`,
+    );
+    if (projection.bindingDimension) {
+      const d = projection.perDim[projection.bindingDimension];
+      lines.push(
+        `projection: binding dimension ${projection.bindingDimension} — ` +
+          `overrun ${formatDuration(d.projectedOverrunMs)}, ETA ${formatDuration(d.etaMs)}`,
+      );
+    }
+    lines.push(
+      `recommended --cap-at: ${DIMENSIONS.map((d) => `${d} ${projection.recommendedCapAt[d] ?? 'unlimited'}`).join(', ')}`,
+    );
+  }
+  emit(ctx, payload, lines.join('\n'));
   return 0;
 }
 
@@ -319,14 +342,21 @@ function cmdStatus(ctx, flags) {
 
 function cmdBudget(ctx, flags) {
   const budget = loadBudgetSeeded(ctx, flags);
-  const snap = budget.toJSON();
-  const lines = [`budget profile "${snap.profile}":`];
-  for (const dim of DIMENSIONS) {
-    const cap = snap.caps[dim] === -1 ? 'unlimited' : snap.caps[dim];
-    const rem = snap.remaining[dim] === -1 ? 'unlimited' : snap.remaining[dim];
-    lines.push(`  ${dim}: spent ${snap.usage[dim]} / cap ${cap} (remaining ${rem})`);
-  }
-  emit(ctx, { ok: true, budget: snap }, lines.join('\n'));
+  const ledger = openLedger(ctx);
+  const { events } = ledger.read();
+  const usage = usageTotals(events);
+  const window = lastRunWindow(events);
+  const durationMs = windowDurationMs(window);
+  const remainingDemand = remainingPlanDemand(events);
+  const { text, projection } = renderBudgetSummary({
+    profile: budget.profile,
+    events,
+    caps: budget.caps,
+    usage,
+    durationMs,
+    remainingDemand,
+  });
+  emit(ctx, { ok: true, budget: budget.toJSON(), projection }, text);
   return 0;
 }
 

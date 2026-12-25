@@ -25,6 +25,17 @@ export { createCheckpoint, idempotencyKey } from './checkpoint.js';
 export { createWorkspace, renderDiff, matchGlob, globToRegExp } from './workspace.js';
 export { createEngine, EXIT_REASONS } from './engine.js';
 export {
+  projectRun,
+  burnRate,
+  usageTotals,
+  lastRunWindow,
+  windowDurationMs,
+  remainingPlanDemand,
+  renderBudgetSummary,
+  formatDuration,
+  CAP_AT_HEADROOM,
+} from './report.js';
+export {
   createFakeProvider,
   createHttpProvider,
   createTokenizerEstimator,
