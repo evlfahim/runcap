@@ -116,6 +116,45 @@ test('engine: deterministic fake model stops with reason capped mid-run', () => 
   assert.equal(result.budget.remaining.tokens, 0);
 });
 
+test('engine: full plan→step→verify→checkpoint loop stops with reason capped', () => {
+  // The required scenario: a deterministic fake model produces 3 steps each
+  // costing 400 tokens against a 900-token cap. step-0 and step-1 pass the
+  // verify gate and checkpoint; step-2 is trimmed to the remaining 100
+  // tokens, executes, checkpoints, and the run stops with reason 'capped'.
+  const { engine, checkpoint } = wire({
+    caps: { tokens: 900 },
+    model: fakeModel({ steps: 3, perStep: { tokens: 400 } }).model,
+    verify: (step, result) => result.ok === true && result.step === step.id,
+  });
+  const result = engine.run();
+
+  // Exit reason and trim detail.
+  assert.equal(result.reason, 'capped');
+  assert.equal(result.detail.step, 'step-2');
+  assert.deepEqual(result.detail.trimmed, [{ dim: 'tokens', cap: 900 }]);
+
+  // The first two steps checkpointed successfully (verified, not resumed).
+  assert.equal(result.completed.length, 3);
+  assert.equal(result.completed[0].id, 'step-0');
+  assert.equal(result.completed[0].resumed, false);
+  assert.equal(result.completed[1].id, 'step-1');
+  assert.equal(result.completed[1].resumed, false);
+
+  // The third step was trimmed: it ran with its demand clamped to the
+  // remaining 100 tokens, so total spend lands exactly on the cap.
+  assert.equal(result.completed[2].id, 'step-2');
+  assert.equal(result.budget.usage.tokens, 900);
+  assert.equal(result.budget.remaining.tokens, 0);
+
+  // The checkpoint cursor records all three steps as done — the trimmed
+  // step-2 checkpointed after passing verify, so a resume picks up cleanly.
+  const cur = checkpoint.cursor();
+  assert.ok(cur.isDone('step-0'));
+  assert.ok(cur.isDone('step-1'));
+  assert.ok(cur.isDone('step-2'));
+  assert.equal(cur.lastIndex, 2);
+});
+
 test('engine: hard stop at a cap boundary — a dimension hits zero with steps left', () => {
   // 3 steps × 450 tokens against a 900-token cap: step-0 and step-1 spend
   // the whole cap, so the run must stop right after step-1 with reason
