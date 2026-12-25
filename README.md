@@ -75,6 +75,33 @@ res.hold({ tokens: 500 }).verdict;            // 'refuse' — only 300 headroom 
 res.commit(h.id);                             // spends 700 tokens
 ```
 
+## Checkpoints
+
+`src/checkpoint.js` (exposed as `createCheckpoint` and `idempotencyKey` from
+`src/api.js`) makes a run resumable:
+
+- **Step cursor** — `recordStepDone(stepId, index, result)` appends a
+  `step_done` event to the ledger; `cursor()` reports completed steps, the
+  last index, and the next index.
+- **Idempotent tool calls** — `runTool(name, args, fn)` hashes
+  `(name, args)` with a canonical-JSON sha256 idempotency key. If the key is
+  already recorded, the stored result is replayed and `fn` is never called;
+  otherwise `fn()` runs once and its result is recorded as a `tool_call`
+  event.
+- **Resume** — after a kill, a fresh handle over the same ledger directory
+  rebuilds the cursor and tool-call log from the events (compaction-safe), so
+  a resumed run replays recorded calls instead of re-executing them.
+
+```js
+import { createLedger, createCheckpoint } from './src/api.js';
+const ck = createCheckpoint({ ledger: createLedger({ dir: '.runcap' }) });
+ck.recordStepDone('plan', 0, { ok: true });
+ck.runTool('write', { path: 'a.txt' }, () => doWrite()); // runs once
+// ... kill, restart, reopen ...
+ck.resume();                                             // cursor at index 1
+ck.runTool('write', { path: 'a.txt' }, () => doWrite()); // replayed, not run
+```
+
 ## Run
 
 ```sh
@@ -90,5 +117,6 @@ node bin/runcap.js --help
 - `src/ledger.js` — append-only JSONL ledger with snapshot compaction
 - `src/budget.js` — five-dimension budgets, runcap.json profiles, preflight gate
 - `src/reserve.js` — two-phase hold → commit → release with TTL expiry
+- `src/checkpoint.js` — step cursor + idempotent tool-call replay
 - `test/` — node:test suite
 - `.runcap/` — per-repo data directory (gitignored)
