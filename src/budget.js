@@ -128,6 +128,20 @@ export function createBudget({ caps = {}, usage = {}, pricing = {}, profile = nu
 }
 
 /**
+ * JSON-safe copy of a per-dimension record: Infinity becomes null (the
+ * convention used by budget.toJSON().remaining), so the record survives
+ * JSON.stringify for ledger events and --json output.
+ */
+export function jsonSafeUsage(u = {}) {
+  const out = {};
+  for (const dim of DIMENSIONS) {
+    const v = u[dim] ?? 0;
+    out[dim] = v === INF ? null : v;
+  }
+  return out;
+}
+
+/**
  * Load a budget from runcap.json in `dir` (default: cwd).
  *
  * @param {object} [opts]
