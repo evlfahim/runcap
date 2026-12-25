@@ -6,6 +6,7 @@ import { join } from 'node:path';
 
 import {
   createBudget,
+  fromJSON,
   loadBudget,
   priceUsage,
   preflight,
@@ -215,6 +216,56 @@ test('preflight: unlimited dimensions (Infinity remaining) always admit', () => 
 test('preflight: rejects malformed step demand', () => {
   assert.throws(() => preflight({ tokens: -1 }, {}), /step\.tokens must be a number >= 0/);
   assert.throws(() => preflight({ files: 'many' }, {}), /step\.files must be a number >= 0/);
+});
+
+test('budget: toJSON preserves unlimited dimensions via the -1 sentinel', () => {
+  const b = createBudget({ caps: { tokens: 900, files: null, toolCalls: null } });
+  const snap = JSON.parse(JSON.stringify(b.toJSON()));
+  // JSON has no Infinity: unlimited dimensions serialize as the -1 sentinel.
+  assert.equal(snap.caps.files, -1);
+  assert.equal(snap.caps.toolCalls, -1);
+  assert.equal(snap.remaining.files, -1);
+  assert.equal(snap.remaining.toolCalls, -1);
+  // Finite dimensions survive untouched.
+  assert.equal(snap.caps.tokens, 900);
+  assert.equal(snap.remaining.tokens, 900);
+});
+
+test('budget: fromJSON round-trip keeps unlimited dimensions infinite in preflight', () => {
+  const b = createBudget({ caps: { tokens: 900, files: null, toolCalls: null } });
+  b.spend({ tokens: 100 });
+  const restored = fromJSON(JSON.parse(JSON.stringify(b.toJSON())));
+
+  // Caps and usage survive the round-trip.
+  assert.equal(restored.caps.tokens, 900);
+  assert.equal(restored.caps.files, Infinity);
+  assert.equal(restored.caps.toolCalls, Infinity);
+  assert.deepEqual(restored.remaining(), {
+    tokens: 800,
+    timeMs: Infinity,
+    files: Infinity,
+    bytes: Infinity,
+    toolCalls: Infinity,
+  });
+
+  // preflight against the restored budget still admits unlimited dimensions
+  // and still trims the finite one.
+  const huge = preflight(
+    { tokens: 900, files: 1e9, toolCalls: 1e9 },
+    restored.remaining(),
+  );
+  assert.equal(huge.verdict, 'trim');
+  assert.equal(huge.step.tokens, 800);
+
+  const admit = preflight(
+    { tokens: 800, files: 1e9, toolCalls: 1e9 },
+    restored.remaining(),
+  );
+  assert.equal(admit.verdict, 'admit');
+
+  // A second round-trip is stable (idempotent sentinel mapping).
+  const again = fromJSON(JSON.parse(JSON.stringify(restored.toJSON())));
+  assert.deepEqual(again.remaining(), restored.remaining());
 });
 
 test('api.js re-exports the budget surface', () => {
