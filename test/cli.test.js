@@ -1,0 +1,251 @@
+/**
+ * CLI tests: every subcommand is exercised through child_process against a
+ * temporary project directory, and the `--json` output shape is asserted.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = fileURLToPath(import.meta.url);
+const bin = join(here, '..', 'bin', 'runcap.js');
+
+function makeProject() {
+  return mkdtempSync(join(tmpdir(), 'runcap-cli-'));
+}
+
+function run(args, cwd) {
+  const out = execFileSync(process.execPath, [bin, ...args], {
+    cwd,
+    encoding: 'utf8',
+    stdio: 'pipe',
+  });
+  return out;
+}
+
+function runJson(args, cwd) {
+  const out = run([...args, '--json'], cwd);
+  return JSON.parse(out);
+}
+
+function withProject(fn) {
+  const dir = makeProject();
+  try {
+    return fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+test('init scaffolds runcap.json and reports it as JSON', () =>
+  withProject((dir) => {
+    const j = runJson(['init'], dir);
+    assert.equal(j.ok, true);
+    assert.equal(j.path, join(dir, 'runcap.json'));
+    assert.ok(j.config.profiles.default);
+    assert.ok(existsSync(join(dir, 'runcap.json')));
+    // The written file is valid JSON with the same shape.
+    const onDisk = JSON.parse(readFileSync(join(dir, 'runcap.json'), 'utf8'));
+    assert.equal(onDisk.profile, 'default');
+    assert.ok(onDisk.profiles.default.tokens > 0);
+  }));
+
+test('init refuses to overwrite without --force', () => {
+  withProject((dir) => {
+    run(['init'], dir);
+    let code = 0;
+    try {
+      run(['init'], dir);
+    } catch (err) {
+      code = err.status;
+    }
+    assert.equal(code, 1);
+    // --force succeeds.
+    const j = runJson(['init', '--force'], dir);
+    assert.equal(j.ok, true);
+  });
+});
+
+test('run executes a capped run and reports the exit reason as JSON', () =>
+  withProject((dir) => {
+    run(['init'], dir);
+    const j = runJson(['run', '--steps', '3', '--tokens', '400'], dir);
+    assert.equal(j.ok, true);
+    // With the default 100k token cap, 3 × 400 fits: the run completes.
+    assert.equal(j.reason, 'done');
+    assert.equal(j.completed.length, 3);
+    assert.ok(j.budget);
+    assert.equal(j.budget.usage.tokens, 1200);
+    assert.ok(Array.isArray(j.diff.touched));
+  }));
+
+test('run trims the last step and exits capped when the cap binds', () =>
+  withProject((dir) => {
+    run(['init'], dir);
+    // Tight cap: 900 tokens, 3 steps × 400 → two full steps + one trimmed.
+    const cfg = JSON.parse(readFileSync(join(dir, 'runcap.json'), 'utf8'));
+    cfg.profiles.default.tokens = 900;
+    cfg.profile = 'default';
+    writeFileSync(join(dir, 'runcap.json'), `${JSON.stringify(cfg, null, 2)}\n`);
+    const j = runJson(['run', '--steps', '3', '--tokens', '400'], dir);
+    assert.equal(j.reason, 'capped');
+    assert.equal(j.completed.length, 3); // the trimmed step still checkpoints
+    assert.equal(j.budget.usage.tokens, 900); // spend lands exactly on the cap
+  }));
+
+test('resume replays recorded tool calls without re-executing them', () =>
+  withProject((dir) => {
+    run(['init'], dir);
+    run(['run', '--steps', '2', '--tokens', '100', '--write-files'], dir);
+    // A second run over the same ledger: steps are already checkpointed, so
+    // resume skips them and the tool calls are replayed, not re-run.
+    const j = runJson(['resume', '--steps', '2', '--tokens', '100', '--write-files'], dir);
+    assert.equal(j.ok, true);
+    assert.equal(j.completed.length, 2);
+    assert.ok(j.completed.every((c) => c.resumed === true));
+    // Tool calls were recorded once and replayed.
+    const r = runJson(['replay'], dir);
+    assert.equal(r.ok, true);
+    assert.equal(r.toolCalls.length, 2);
+    assert.ok(r.toolCalls.every((t) => t.name === 'write'));
+    assert.ok(r.toolCalls.every((t) => typeof t.key === 'string' && t.key.length === 64));
+  }));
+
+test('kill records a kill request visible in status', () =>
+  withProject((dir) => {
+    run(['init'], dir);
+    const j = runJson(['kill'], dir);
+    assert.equal(j.ok, true);
+    assert.equal(j.killRequested, true);
+    const s = runJson(['status'], dir);
+    assert.equal(s.killRequested, true);
+  }));
+
+test('status reports run state with the expected JSON shape', () =>
+  withProject((dir) => {
+    run(['init'], dir);
+    run(['run', '--steps', '2', '--tokens', '100'], dir);
+    const s = runJson(['status'], dir);
+    assert.equal(s.ok, true);
+    assert.equal(s.runs, 1);
+    assert.equal(s.lastExitReason, 'done');
+    assert.equal(s.completedSteps.length, 2);
+    assert.deepEqual(s.completedSteps.map((c) => c.step), ['step-0', 'step-1']);
+    assert.equal(s.usage.tokens, 200);
+    assert.ok(s.budget);
+    assert.ok(s.budget.caps);
+    assert.ok(s.budget.usage);
+    assert.ok(s.budget.remaining);
+    assert.ok(typeof s.lastSeq === 'number');
+  }));
+
+test('budget reports caps, usage and remaining per dimension', () =>
+  withProject((dir) => {
+    run(['init'], dir);
+    run(['run', '--steps', '1', '--tokens', '100'], dir);
+    const b = runJson(['budget'], dir);
+    assert.equal(b.ok, true);
+    assert.equal(b.budget.profile, 'default');
+    for (const dim of ['tokens', 'timeMs', 'files', 'bytes', 'toolCalls']) {
+      assert.ok(dim in b.budget.caps, `caps.${dim}`);
+      assert.ok(dim in b.budget.usage, `usage.${dim}`);
+      assert.ok(dim in b.budget.remaining, `remaining.${dim}`);
+    }
+    assert.equal(b.budget.usage.tokens, 100);
+    assert.equal(b.budget.remaining.tokens, b.budget.caps.tokens - 100);
+  }));
+
+test('diff renders the touched files as JSON and text', () =>
+  withProject((dir) => {
+    run(['init'], dir);
+    run(['run', '--steps', '2', '--tokens', '100', '--write-files'], dir);
+    const j = runJson(['diff'], dir);
+    assert.equal(j.ok, true);
+    assert.ok(Array.isArray(j.diff.added));
+    assert.ok(Array.isArray(j.diff.modified));
+    assert.ok(Array.isArray(j.diff.deleted));
+    assert.ok(j.diff.totals.files >= 2);
+    assert.equal(j.diff.added.length, 2); // step-0.txt and step-1.txt
+    assert.match(j.text, /file.*changed/);
+    // Text mode prints the same rendering.
+    const text = run(['diff'], dir);
+    assert.match(text, /step-0\.txt/);
+  }));
+
+test('diff without a prior run fails with a readable message', () =>
+  withProject((dir) => {
+    run(['init'], dir);
+    let code = 0;
+    let stderr = '';
+    try {
+      run(['diff'], dir);
+    } catch (err) {
+      code = err.status;
+      stderr = err.stderr;
+    }
+    assert.equal(code, 1);
+    assert.match(stderr, /workspace_before/);
+  }));
+
+test('handoff writes HANDOFF.md and is idempotent', () =>
+  withProject((dir) => {
+    run(['init'], dir);
+    run(['run', '--steps', '2', '--tokens', '100', '--write-files'], dir);
+    const j = runJson(['handoff'], dir);
+    assert.equal(j.ok, true);
+    assert.equal(j.path, join(dir, 'HANDOFF.md'));
+    assert.ok(j.bytes > 0);
+    assert.equal(j.exitReason, 'done');
+    const first = readFileSync(join(dir, 'HANDOFF.md'), 'utf8');
+    assert.match(first, /^# HANDOFF/);
+    assert.match(first, /## Exit/);
+    assert.match(first, /## Budget/);
+    assert.match(first, /## Diff/);
+    assert.match(first, /step-0\.txt/);
+    // Re-running is idempotent: same content, same byte count.
+    const j2 = runJson(['handoff'], dir);
+    assert.equal(j2.bytes, j.bytes);
+    assert.equal(readFileSync(join(dir, 'HANDOFF.md'), 'utf8'), first);
+  }));
+
+test('every subcommand accepts --json and prints parseable JSON', () =>
+  withProject((dir) => {
+    run(['init'], dir);
+    run(['run', '--steps', '1', '--tokens', '10'], dir);
+    for (const cmd of ['init', 'run', 'resume', 'kill', 'handoff', 'diff', 'status', 'budget', 'replay']) {
+      const j = runJson([cmd], dir);
+      assert.equal(j.ok, true, `${cmd} --json must carry ok: true`);
+      assert.equal(typeof j, 'object');
+    }
+  }));
+
+test('text mode prints human-readable summaries', () =>
+  withProject((dir) => {
+    run(['init'], dir);
+    const out = run(['run', '--steps', '1', '--tokens', '10'], dir);
+    assert.match(out, /run finished: done/);
+    const b = run(['budget'], dir);
+    assert.match(b, /budget profile "default"/);
+    assert.match(b, /tokens: spent/);
+  }));
+
+test('unknown command still exits 2 and --help lists every subcommand', () => {
+  withProject((dir) => {
+    let code = 0;
+    try {
+      run(['nope'], dir);
+    } catch (err) {
+      code = err.status;
+    }
+    assert.equal(code, 2);
+    const help = run(['--help'], dir);
+    for (const cmd of ['init', 'run', 'resume', 'kill', 'handoff', 'diff', 'status', 'budget', 'replay']) {
+      assert.ok(help.includes(cmd), `--help must mention ${cmd}`);
+    }
+  });
+});

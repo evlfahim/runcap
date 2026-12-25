@@ -2,15 +2,45 @@
 /**
  * runcap CLI entry point.
  *
- * Step 1 scaffold: only `--version` / `-v` / `--help` are implemented.
- * Subcommands (init, run, resume, kill, handoff, diff, status, budget, replay)
- * land in later steps; the dispatch table below is where they plug in.
+ * Subcommands:
+ *   init     scaffold runcap.json in the project directory
+ *   run      run a capped run (offline fake provider by default)
+ *   resume   continue a killed/capped run from its checkpoint cursor
+ *   kill     request a graceful kill (drains at the next checkpoint boundary)
+ *   handoff  write HANDOFF.md (diff stat, budget spent vs capped, open work)
+ *   diff     render the diff of everything the run touched
+ *   status   run state: exit reason, completed steps, usage totals
+ *   budget   caps / usage / remaining per dimension
+ *   replay   list recorded tool calls (idempotency-keyed, replayed on resume)
+ *
+ * Global flags:
+ *   --json          machine-readable output on every command
+ *   --dir, -C <d>   project directory (default: cwd)
+ *   --profile <p>   budget profile from runcap.json
+ *   --steps <n>     fake provider: number of steps (default 3)
+ *   --tokens <n>    fake provider: tokens demanded per step (default 400)
+ *   --write-files   fake provider: write one file per step through a tool
+ *   --force         init: overwrite an existing runcap.json
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import {
+  createLedger,
+  loadBudget,
+  createReserver,
+  createCheckpoint,
+  createWorkspace,
+  renderDiff,
+  createEngine,
+  createFakeProvider,
+  DIMENSIONS,
+} from '../src/api.js';
 
-const here = dirname(fileURLToPath(import.meta.url));
+const here = fileURLToPath(import.meta.url);
+const DATA_DIR = '.runcap';
+const CONFIG_NAME = 'runcap.json';
+const HANDOFF_NAME = 'HANDOFF.md';
 
 function readVersion() {
   try {
@@ -26,13 +56,381 @@ const USAGE = `runcap v${readVersion()} — local-first agent run cap
 Usage: runcap <command> [options]
 
 Commands:
-  --version, -v   print the runcap version and exit
-  --help, -h      print this help and exit
+  init                 scaffold runcap.json in the project directory
+  run                  run a capped run (offline fake provider)
+  resume               resume a killed/capped run from its checkpoint
+  kill                 request a graceful kill at the next checkpoint
+  handoff              write HANDOFF.md with diff, budget and open work
+  diff                 render the diff of everything the run touched
+  status               run state: exit reason, completed steps, usage
+  budget               caps / usage / remaining per budget dimension
+  replay               list recorded tool calls (idempotency-keyed)
 
-(Init/run/resume/kill/handoff/diff/status/budget/replay arrive in later steps.)
+Global flags:
+  --json               machine-readable output
+  --dir, -C <dir>      project directory (default: cwd)
+  --profile <name>     budget profile from runcap.json
+  --steps <n>          fake provider: number of steps (default 3)
+  --tokens <n>         fake provider: tokens per step (default 400)
+  --write-files        fake provider: write one file per step
+  --force              init: overwrite an existing runcap.json
+
+Other:
+  --version, -v        print the runcap version and exit
+  --help, -h           print this help and exit
 `;
 
-export function main(argv = process.argv.slice(2)) {
+// ---------------------------------------------------------------------------
+// argument parsing
+// ---------------------------------------------------------------------------
+
+function parseArgs(argv) {
+  const flags = {};
+  const positional = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--json') flags.json = true;
+    else if (a === '--force') flags.force = true;
+    else if (a === '--write-files') flags.writeFiles = true;
+    else if (a === '--dir' || a === '-C') flags.dir = argv[++i];
+    else if (a === '--profile') flags.profile = argv[++i];
+    else if (a === '--steps') flags.steps = Number(argv[++i]);
+    else if (a === '--tokens') flags.tokens = Number(argv[++i]);
+    else positional.push(a);
+  }
+  return { command: positional[0] ?? null, rest: positional.slice(1), flags };
+}
+
+function requireNumber(flags, name) {
+  const v = flags[name];
+  if (v === undefined) return undefined;
+  if (!Number.isFinite(v) || v < 0) {
+    throw new Error(`--${name} must be a non-negative number, got ${JSON.stringify(v)}`);
+  }
+  return v;
+}
+
+// ---------------------------------------------------------------------------
+// shared context helpers
+// ---------------------------------------------------------------------------
+
+function ctxFor(flags) {
+  const dir = resolve(flags.dir ?? '.');
+  return {
+    dir,
+    configPath: join(dir, CONFIG_NAME),
+    dataDir: join(dir, DATA_DIR),
+    json: Boolean(flags.json),
+  };
+}
+
+function openLedger(ctx) {
+  return createLedger({ dir: ctx.dataDir });
+}
+
+function loadBudgetOr(ctx, flags) {
+  return loadBudget({ dir: ctx.dir, profile: flags.profile });
+}
+
+function emit(ctx, payload, text) {
+  if (ctx.json) {
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+  } else {
+    process.stdout.write(`${text}\n`);
+  }
+}
+
+function fail(message) {
+  process.stderr.write(`runcap: ${message}\n`);
+  return 1;
+}
+
+// ---------------------------------------------------------------------------
+// init
+// ---------------------------------------------------------------------------
+
+const DEFAULT_CONFIG = {
+  profile: 'default',
+  profiles: {
+    default: { tokens: 100000, timeMs: 600000, files: 20, bytes: 500000, toolCalls: 50 },
+  },
+  pricing: {},
+};
+
+function cmdInit(ctx, flags) {
+  if (existsSync(ctx.configPath) && !flags.force) {
+    throw new Error(`${CONFIG_NAME} already exists in ${ctx.dir} (use --force to overwrite)`);
+  }
+  const config = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
+  writeFileSync(ctx.configPath, `${JSON.stringify(config, null, 2)}\n`);
+  emit(
+    ctx,
+    { ok: true, path: ctx.configPath, config },
+    `wrote ${ctx.configPath} (profile "${config.profile}")`,
+  );
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// run / resume
+// ---------------------------------------------------------------------------
+
+function buildRun(ctx, flags) {
+  const budget = loadBudgetOr(ctx, flags);
+  const ledger = openLedger(ctx);
+  const checkpoint = createCheckpoint({ ledger });
+  const reserver = createReserver({ budget });
+  const workspace = createWorkspace({ root: ctx.dir });
+  const model = createFakeProvider({
+    steps: flags.steps ?? 3,
+    perStep: { tokens: flags.tokens ?? 400 },
+    writeFiles: Boolean(flags.writeFiles),
+    root: ctx.dir,
+  });
+  const engine = createEngine({ budget, ledger, checkpoint, reserver, workspace, model });
+  return { budget, ledger, checkpoint, reserver, workspace, engine };
+}
+
+async function cmdRun(ctx, flags) {
+  const { ledger, workspace, engine } = buildRun(ctx, flags);
+  // Record the pre-run workspace snapshot so `runcap diff` and `handoff` can
+  // render the diff of everything the run touched.
+  ledger.append('workspace_before', workspace.snapshot());
+  const result = await engine.run();
+  emit(
+    ctx,
+    { ok: true, ...result },
+    `run finished: ${result.reason} (${result.completed.length} step(s) completed)`,
+  );
+  return 0;
+}
+
+async function cmdResume(ctx, flags) {
+  // Resume is the same engine loop: checkpointed steps are skipped and
+  // recorded tool calls are replayed instead of re-executed.
+  return cmdRun(ctx, flags);
+}
+
+// ---------------------------------------------------------------------------
+// kill
+// ---------------------------------------------------------------------------
+
+function cmdKill(ctx) {
+  const ledger = openLedger(ctx);
+  ledger.append('kill_requested', {});
+  emit(
+    ctx,
+    { ok: true, killRequested: true },
+    'kill requested — the engine drains to the next checkpoint boundary',
+  );
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// status
+// ---------------------------------------------------------------------------
+
+function usageTotals(events) {
+  const totals = {};
+  for (const dim of DIMENSIONS) totals[dim] = 0;
+  for (const ev of events) {
+    if (ev.type !== 'usage') continue;
+    for (const dim of DIMENSIONS) totals[dim] += ev.data.usage?.[dim] ?? 0;
+  }
+  return totals;
+}
+
+function cmdStatus(ctx, flags) {
+  const ledger = openLedger(ctx);
+  const { events, lastSeq } = ledger.read();
+  const runEnds = events.filter((e) => e.type === 'run_end');
+  const lastRunEnd = runEnds.length ? runEnds[runEnds.length - 1] : null;
+  const completedSteps = events
+    .filter((e) => e.type === 'step_done')
+    .map((e) => ({ step: e.data.step, index: e.data.index, seq: e.seq }));
+  const killRequested = events.some((e) => e.type === 'kill_requested');
+  let budget = null;
+  try {
+    budget = loadBudgetOr(ctx, flags).toJSON();
+  } catch {
+    budget = null; // no runcap.json yet — status still works
+  }
+  const payload = {
+    ok: true,
+    lastSeq,
+    runs: runEnds.length,
+    lastExitReason: lastRunEnd ? lastRunEnd.data.reason : null,
+    lastRunDetail: lastRunEnd ? lastRunEnd.data.detail : null,
+    completedSteps,
+    killRequested,
+    usage: usageTotals(events),
+    budget,
+  };
+  emit(
+    ctx,
+    payload,
+    `status: ${payload.runs} run(s), last exit: ${payload.lastExitReason ?? 'none'}, ` +
+      `${completedSteps.length} checkpointed step(s), kill requested: ${killRequested}`,
+  );
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// budget
+// ---------------------------------------------------------------------------
+
+function cmdBudget(ctx, flags) {
+  const budget = loadBudgetOr(ctx, flags);
+  const snap = budget.toJSON();
+  const lines = [`budget profile "${snap.profile}":`];
+  for (const dim of DIMENSIONS) {
+    const cap = snap.caps[dim] === -1 ? 'unlimited' : snap.caps[dim];
+    const rem = snap.remaining[dim] === -1 ? 'unlimited' : snap.remaining[dim];
+    lines.push(`  ${dim}: spent ${snap.usage[dim]} / cap ${cap} (remaining ${rem})`);
+  }
+  emit(ctx, { ok: true, budget: snap }, lines.join('\n'));
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// diff
+// ---------------------------------------------------------------------------
+
+function lastWorkspaceBefore(ledger) {
+  const { events } = ledger.read();
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    if (events[i].type === 'workspace_before') return events[i].data;
+  }
+  return null;
+}
+
+function cmdDiff(ctx) {
+  const ledger = openLedger(ctx);
+  const before = lastWorkspaceBefore(ledger);
+  if (!before) {
+    throw new Error('no workspace_before snapshot in the ledger — run `runcap run` first');
+  }
+  const workspace = createWorkspace({ root: ctx.dir });
+  const d = workspace.diff(before);
+  emit(ctx, { ok: true, diff: d, text: renderDiff(d) }, renderDiff(d));
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// replay
+// ---------------------------------------------------------------------------
+
+function cmdReplay(ctx) {
+  const ledger = openLedger(ctx);
+  const { events } = ledger.read();
+  const toolCalls = events
+    .filter((e) => e.type === 'tool_call')
+    .map((e) => ({
+      seq: e.seq,
+      key: e.data.key,
+      name: e.data.name,
+      args: e.data.args,
+      result: e.data.result,
+    }));
+  emit(
+    ctx,
+    { ok: true, toolCalls },
+    `replay: ${toolCalls.length} recorded tool call(s)` +
+      (toolCalls.length ? ` (${toolCalls.map((t) => t.name).join(', ')})` : ''),
+  );
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// handoff
+// ---------------------------------------------------------------------------
+
+function cmdHandoff(ctx, flags) {
+  const ledger = openLedger(ctx);
+  const { events } = ledger.read();
+  const runEnds = events.filter((e) => e.type === 'run_end');
+  const lastRunEnd = runEnds.length ? runEnds[runEnds.length - 1] : null;
+  const completed = events
+    .filter((e) => e.type === 'step_done')
+    .map((e) => e.data.step);
+  const usage = usageTotals(events);
+
+  let budget = null;
+  try {
+    budget = loadBudgetOr(ctx, flags).toJSON();
+  } catch {
+    budget = null;
+  }
+
+  const before = lastWorkspaceBefore(ledger);
+  const workspace = createWorkspace({ root: ctx.dir });
+  const diff = before ? workspace.diff(before) : null;
+
+  const lines = [];
+  lines.push('# HANDOFF');
+  lines.push('');
+  lines.push(`Generated by runcap v${readVersion()}.`);
+  lines.push('');
+  lines.push('## Exit');
+  lines.push('');
+  lines.push(`- exit reason: ${lastRunEnd ? lastRunEnd.data.reason : 'none (no run recorded)'}`);
+  lines.push(`- completed steps: ${completed.length ? completed.join(', ') : 'none'}`);
+  if (lastRunEnd?.data?.detail) {
+    lines.push(`- detail: ${JSON.stringify(lastRunEnd.data.detail)}`);
+  }
+  lines.push('');
+  lines.push('## Budget (spent vs capped)');
+  lines.push('');
+  if (budget) {
+    lines.push('| dimension | spent | cap | remaining |');
+    lines.push('|---|---|---|---|');
+    for (const dim of DIMENSIONS) {
+      const cap = budget.caps[dim] === -1 ? 'unlimited' : budget.caps[dim];
+      const rem = budget.remaining[dim] === -1 ? 'unlimited' : budget.remaining[dim];
+      lines.push(`| ${dim} | ${usage[dim]} | ${cap} | ${rem} |`);
+    }
+  } else {
+    lines.push(`(no ${CONFIG_NAME} found — usage only)`);
+    for (const dim of DIMENSIONS) lines.push(`- ${dim}: ${usage[dim]}`);
+  }
+  lines.push('');
+  lines.push('## Diff');
+  lines.push('');
+  lines.push(diff ? renderDiff(diff) : '(no workspace snapshot recorded)');
+  lines.push('');
+  lines.push('## Open questions');
+  lines.push('');
+  lines.push('- (none recorded)');
+  lines.push('');
+
+  const content = lines.join('\n');
+  const path = join(ctx.dir, HANDOFF_NAME);
+  writeFileSync(path, content);
+  emit(
+    ctx,
+    { ok: true, path, bytes: Buffer.byteLength(content), exitReason: lastRunEnd?.data?.reason ?? null },
+    `wrote ${path} (${Buffer.byteLength(content)} bytes)`,
+  );
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// dispatch
+// ---------------------------------------------------------------------------
+
+const COMMANDS = {
+  init: cmdInit,
+  run: cmdRun,
+  resume: cmdResume,
+  kill: cmdKill,
+  handoff: cmdHandoff,
+  diff: cmdDiff,
+  status: cmdStatus,
+  budget: cmdBudget,
+  replay: cmdReplay,
+};
+
+export async function main(argv = process.argv.slice(2)) {
   if (argv.length === 0) {
     process.stdout.write(USAGE);
     return 0;
@@ -46,13 +444,32 @@ export function main(argv = process.argv.slice(2)) {
     process.stdout.write(USAGE);
     return 0;
   }
-  process.stderr.write(`runcap: unknown command "${flag}" (try --help)\n`);
-  return 2;
+
+  const { command, flags } = parseArgs(argv);
+  if (!command) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  const handler = COMMANDS[command];
+  if (!handler) {
+    process.stderr.write(`runcap: unknown command "${command}" (try --help)\n`);
+    return 2;
+  }
+
+  try {
+    requireNumber(flags, 'steps');
+    requireNumber(flags, 'tokens');
+    const ctx = ctxFor(flags);
+    return await handler(ctx, flags);
+  } catch (err) {
+    return fail(err.message);
+  }
 }
 
 // Run as CLI only when invoked directly (not when imported by tests).
-const invokedDirectly =
-  process.argv[1] && fileURLToPath(import.meta.url) === join(process.argv[1]);
+const invokedDirectly = process.argv[1] && fileURLToPath(import.meta.url) === join(process.argv[1]);
 if (invokedDirectly) {
-  process.exitCode = main();
+  main().then((code) => {
+    process.exitCode = code;
+  });
 }
