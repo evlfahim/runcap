@@ -36,7 +36,7 @@
  * runs is re-seeded into the budget automatically when the budget starts at
  * zero usage.
  */
-import { preflight, jsonSafeUsage, DIMENSIONS } from './budget.js';
+import { preflight, fromJSON, jsonSafeUsage, DIMENSIONS } from './budget.js';
 
 export const EXIT_REASONS = ['done', 'capped', 'killed', 'refused', 'verify-failed'];
 
@@ -125,6 +125,15 @@ export function createEngine({
     if (!seen) return false;
     const current = budget.toJSON().usage;
     if (!isZeroUsage(current)) return false;
+    // Re-seed through a JSON round-trip: toJSON() encodes unlimited
+    // dimensions as the -1 sentinel and fromJSON() restores Infinity, so
+    // committed usage lands on a budget that still prices unlimited
+    // dimensions as infinite.
+    const restored = fromJSON(budget.toJSON());
+    restored.spend(totals);
+    for (const dim of DIMENSIONS) {
+      budget.caps[dim] = restored.caps[dim];
+    }
     budget.spend(totals);
     return true;
   }
@@ -179,6 +188,10 @@ export function createEngine({
         detail = { step: step.id, index: i, preflight: pf.reason };
         break;
       }
+      // A trim verdict means the cap boundary was reached mid-run: the step
+      // executes with its demand clamped to the remaining headroom, then the
+      // run stops with reason 'capped' (option b of the trim policy).
+      const trimmed = pf.verdict === 'trim';
 
       // 2. Hold: reserve the (possibly trimmed) demand two-phase.
       const hold = reserver.hold(pf.step, { label: step.id });
@@ -232,6 +245,28 @@ export function createEngine({
       // 6. Checkpoint.
       checkpoint.recordStepDone(step.id, i, out.result ?? null);
       completed.push({ id: step.id, index: i, result: out.result ?? null, resumed: false });
+
+      // 6b. Trim policy (option b): a trimmed step executed with its demand
+      //     clamped to the remaining headroom, so the cap boundary was
+      //     reached — stop the run with reason 'capped'. A pending graceful
+      //     kill takes precedence: the engine drains to this checkpoint
+      //     boundary and exits as killed.
+      if (trimmed) {
+        if (killRequested) {
+          reason = 'killed';
+          detail = { atStep: step.id, index: i };
+          break;
+        }
+        reason = 'capped';
+        detail = {
+          step: step.id,
+          index: i,
+          trimmed: DIMENSIONS.filter(
+            (d) => (demand[d] ?? 0) > 0 && (pf.step[d] ?? 0) < (demand[d] ?? 0),
+          ).map((d) => ({ dim: d, cap: budget.caps[d] })),
+        };
+        break;
+      }
 
       // 7. Hard stop at a cap boundary: a dimension hit zero with steps left.
       const rem = budget.remaining();

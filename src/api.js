@@ -15,7 +15,9 @@ export {
   loadBudget,
   priceUsage,
   preflight,
+  fromJSON,
   jsonSafeUsage,
+  jsonSafeRemaining,
   DIMENSIONS,
 } from './budget.js';
 export { createReserver } from './reserve.js';

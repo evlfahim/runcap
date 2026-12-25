@@ -115,22 +115,61 @@ export function createBudget({ caps = {}, usage = {}, pricing = {}, profile = nu
       return this.remaining();
     },
 
-    /** Snapshot for JSON output / ledger events. */
+    /**
+     * Snapshot for JSON output / ledger events.
+     *
+     * `remaining` preserves Infinity via the -1 sentinel: JSON has no
+     * Infinity, so an unlimited dimension serializes as -1 (a cap can never
+     * be negative, so -1 is unambiguous). `fromJSON` maps it back, so a
+     * budget round-tripped through JSON keeps treating unlimited dimensions
+     * as infinite in preflight.
+     */
     toJSON() {
       return {
         profile,
-        caps: { ...normalized },
+        caps: jsonSafeRemaining(normalized),
         usage: { ...spent },
-        remaining: this.remaining(),
+        remaining: jsonSafeRemaining(this.remaining()),
       };
     },
   };
 }
 
 /**
- * JSON-safe copy of a per-dimension record: Infinity becomes null (the
- * convention used by budget.toJSON().remaining), so the record survives
+ * Rebuild a budget from a `toJSON()` snapshot (e.g. after a JSON round-trip
+ * through the ledger or `--json` output). The -1 sentinel in `caps` and
+ * `remaining` restores Infinity, so unlimited dimensions stay unlimited.
+ *
+ * @param {object} snap a budget snapshot from toJSON()
+ */
+export function fromJSON(snap = {}) {
+  const caps = {};
+  for (const dim of DIMENSIONS) {
+    const v = snap.caps?.[dim];
+    caps[dim] = v === -1 ? INF : v;
+  }
+  const usage = {};
+  for (const dim of DIMENSIONS) usage[dim] = snap.usage?.[dim] ?? 0;
+  return createBudget({ caps, usage, pricing: snap.pricing ?? {}, profile: snap.profile ?? null });
+}
+
+/**
+ * JSON-safe copy of a remaining-headroom record: Infinity becomes -1 (the
+ * sentinel used by budget.toJSON().remaining), so the record survives
  * JSON.stringify for ledger events and --json output.
+ */
+export function jsonSafeRemaining(r = {}) {
+  const out = {};
+  for (const dim of DIMENSIONS) {
+    const v = r[dim] ?? 0;
+    out[dim] = v === INF ? -1 : v;
+  }
+  return out;
+}
+
+/**
+ * JSON-safe copy of a usage record: Infinity becomes null (usage is never
+ * infinite, but a null keeps the record JSON-safe if one slips in).
  */
 export function jsonSafeUsage(u = {}) {
   const out = {};
