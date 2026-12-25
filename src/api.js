@@ -9,7 +9,8 @@
 
 export const API_VERSION = 1;
 
-/** Placeholder until src/ledger.js lands in step 2. */
+export { createLedger } from './ledger.js';
+
 export function version() {
   return '0.1.0';
 }
