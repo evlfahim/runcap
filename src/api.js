@@ -19,6 +19,7 @@ export {
 } from './budget.js';
 export { createReserver } from './reserve.js';
 export { createCheckpoint, idempotencyKey } from './checkpoint.js';
+export { createWorkspace, renderDiff, matchGlob, globToRegExp } from './workspace.js';
 
 export function version() {
   return '0.1.0';
