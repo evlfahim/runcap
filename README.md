@@ -298,6 +298,27 @@ budget profile "default":
   toolCalls: spent 0 / cap 50 (remaining 50)
 ```
 
+## Demo
+
+`npm run demo` runs a scripted three-step task end to end in a throwaway
+temp directory, driving the real CLI:
+
+1. **init** — scaffold a `runcap.json` with a 900-token cap
+2. **run** — a three-step task, 400 tokens per step, each step writing a
+   file through an idempotent tool call; step-2 is trimmed to the remaining
+   100 tokens and the run ends with exit reason `capped`
+3. **resume** — the cap is raised to 1000 tokens; checkpointed steps are
+   skipped and recorded tool calls are replayed (the write tool runs exactly
+   once per step), and the run ends `done`
+4. **handoff** — write `HANDOFF.md` with the diff stat, budget spent vs
+   capped and completed vs remaining work
+5. **diff** — render the diff of everything the run touched and save it as a
+   non-empty `DIFF.txt` artifact
+
+The demo exits 0 when every assertion holds and prints a short narrative of
+each phase. `test/demo.test.js` pins the contract: the demo exits 0 and
+writes a non-empty diff artifact.
+
 ## Layout
 
 - `bin/runcap.js` — CLI entry point (init, run, resume, kill, handoff, diff, status, budget, replay)
@@ -310,5 +331,6 @@ budget profile "default":
 - `src/workspace.js` — file snapshots, diff classification, blast-radius gate
 - `src/engine.js` — plan → preflight → hold → step → commit → verify → checkpoint loop
 - `src/provider.js` — fake / HTTP model providers + tokenizer-optional estimator
+- `examples/demo.js` — scripted capped → resumed → handed-back demo (`npm run demo`)
 - `test/` — node:test suite
 - `.runcap/` — per-repo data directory (gitignored)

@@ -249,9 +249,14 @@ async function cmdRun(ctx, flags) {
   // render the diff of everything the run touched.
   ledger.append('workspace_before', workspace.snapshot());
   // Record the plan so `runcap handoff` can report completed vs remaining
-  // work without re-running the model.
+  // work without re-running the model. The plan is recorded once per ledger:
+  // a resume replays the same recorded plan instead of appending a second
+  // one, so the handoff's completed-vs-remaining view stays stable.
+  const existing = ledger.read().events.find((e) => e.type === 'plan');
   const plan = await model.plan();
-  ledger.append('plan', { steps: plan.map((s) => ({ id: s.id, demand: s.demand ?? {} })) });
+  if (!existing) {
+    ledger.append('plan', { steps: plan.map((s) => ({ id: s.id, demand: s.demand ?? {} })) });
+  }
   // A pending kill flag (set by `runcap kill` before the run) is honoured by
   // the engine itself: it re-reads the ledger at every checkpoint boundary.
   const result = await engine.run();
@@ -490,7 +495,17 @@ function cmdHandoff(ctx, flags) {
   } catch {
     workspace = createWorkspace({ root: ctx.dir, ignore: [HANDOFF_NAME] });
   }
-  const diff = before ? workspace.diff(before) : null;
+  // The handoff reports the diff of everything the *whole* run touched: the
+  // first run's workspace_before snapshot, not the most recent one (a resume
+  // re-snapshots at its start, which would hide the files the first run
+  // wrote). Fall back to the last snapshot when no first-run snapshot exists.
+  const firstBefore = (() => {
+    for (const ev of events) {
+      if (ev.type === 'workspace_before') return ev.data;
+    }
+    return before;
+  })();
+  const diff = firstBefore ? workspace.diff(firstBefore) : null;
 
   const lines = [];
   lines.push('# HANDOFF');
