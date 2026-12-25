@@ -97,19 +97,23 @@ test('engine: all steps complete → reason done, every step checkpointed', () =
 
 test('engine: deterministic fake model stops with reason capped mid-run', () => {
   // 3 steps × 400 tokens against a 900-token cap: step-0 and step-1 fit
-  // (800 spent), step-2 needs 400 with only 100 left → the hold is refused.
+  // (800 spent), step-2 needs 400 with only 100 left → preflight trims it
+  // to 100, the trimmed step executes and checkpoints, then the run stops
+  // with reason 'capped' (trim policy option b).
   const { engine, budget } = wire({
     caps: { tokens: 900 },
     model: fakeModel({ steps: 3, perStep: { tokens: 400 } }).model,
   });
   const result = engine.run();
   assert.equal(result.reason, 'capped');
-  assert.equal(result.completed.length, 2);
-  assert.equal(result.remainingSteps, 1);
+  assert.equal(result.completed.length, 3);
+  assert.equal(result.completed[2].id, 'step-2');
+  assert.equal(result.remainingSteps, 0);
   assert.equal(result.detail.step, 'step-2');
-  assert.match(result.detail.reserve, /hold refused/);
-  assert.equal(budget.usage.tokens, 800);
-  assert.equal(budget.remaining().tokens, 100);
+  assert.equal(result.detail.trimmed[0].dim, 'tokens');
+  assert.equal(result.detail.trimmed[0].cap, 900);
+  assert.equal(budget.usage.tokens, 900);
+  assert.equal(budget.remaining().tokens, 0);
 });
 
 test('engine: hard stop at a cap boundary — a dimension hits zero with steps left', () => {
@@ -139,12 +143,13 @@ test('engine: preflight refuse → reason refused (trim disabled)', () => {
 
 test('engine: trim verdict runs the step with the clamped demand', () => {
   // Step demands 5000 tokens against a 1000 cap → preflight trims to 1000.
-  // Step demands 5000 tokens against a 1000 cap → preflight trims to 1000.
+  // The trimmed step executes and checkpoints, then the run stops with
+  // reason 'capped' (trim policy option b).
   const model = fakeModel({ steps: 1 }).model;
   model.plan = () => [{ id: 'big', demand: { tokens: 5000 } }];
   const w = wire({ caps: { tokens: 1000 }, model });
   const result = w.engine.run();
-  assert.equal(result.reason, 'done');
+  assert.equal(result.reason, 'capped');
   assert.equal(result.completed.length, 1);
   assert.equal(result.completed[0].id, 'big');
   assert.equal(w.budget.usage.tokens, 1000); // clamped to the cap, not 5000
@@ -209,11 +214,11 @@ test('engine: resume skips checkpointed steps and replays tool calls', () => {
   const engine = createEngine({ budget, ledger, checkpoint, reserver, model: fake.model });
   const first = engine.run();
   assert.equal(first.reason, 'capped');
-  assert.equal(first.completed.length, 2);
+  assert.equal(first.completed.length, 3); // step-2 ran trimmed, then capped
   const filesAfterFirst = fake.toolRuns();
 
   // Resume with a fresh handle over the same ledger: usage is re-seeded from
-  // the ledger, step-0/step-1 are skipped, step-2 runs.
+  // the ledger, every step is already checkpointed, so nothing re-executes.
   const budget2 = createBudget({ caps: { tokens: 1200 } });
   const reserver2 = createReserver({ budget: budget2 });
   const checkpoint2 = createCheckpoint({ ledger });
@@ -221,8 +226,7 @@ test('engine: resume skips checkpointed steps and replays tool calls', () => {
   const second = engine2.run();
   assert.equal(second.reason, 'done');
   assert.equal(second.completed.length, 3);
-  assert.ok(second.completed[0].resumed && second.completed[1].resumed);
-  assert.ok(!second.completed[2].resumed);
+  assert.ok(second.completed.every((c) => c.resumed));
   // The write tool ran exactly once per (name, args) across both runs.
   assert.equal(fake.toolRuns(), filesAfterFirst);
   assert.equal(budget2.usage.tokens, 1200);

@@ -165,14 +165,16 @@ export function createEngine({
 
     for (let i = 0; i < plan.length; i += 1) {
       const step = plan[i];
-      processed = i + 1;
 
-      // Graceful kill: drain to the next checkpoint boundary, then exit.
+      // Graceful kill: drain to the next checkpoint boundary, then exit. The
+      // step the kill lands on is NOT consumed — a resumed run picks it up.
       if (killRequested) {
         reason = 'killed';
         detail = { atStep: step.id, index: i };
         break;
       }
+
+      processed = i + 1;
 
       // Resume: skip steps already checkpointed in the ledger.
       if (cursor.isDone(step.id)) {
