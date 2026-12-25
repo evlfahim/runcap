@@ -285,9 +285,11 @@ function cmdStatus(ctx, flags) {
 
   // Burn-rate projection over the last run window: burn rate per dimension,
   // projected overrun, ETA and the recommended --cap-at for a resume.
+  // The budget is seeded from the ledger's committed usage so the `budget`
+  // block in the payload agrees with the projection.
   let budget = null;
   try {
-    budget = loadBudgetOr(ctx, flags);
+    budget = loadBudgetSeeded(ctx, flags);
   } catch {
     budget = null; // no runcap.json yet — status still works
   }
