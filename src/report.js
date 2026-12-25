@@ -85,9 +85,14 @@ export function remainingPlanDemand(events) {
   const done = new Set(
     events.filter((e) => e.type === 'step_done').map((e) => e.data.step),
   );
+  // A trimmed/capped step is checkpointed but only partially executed, so a
+  // step named by the last run_end's detail still counts as remaining work
+  // (mirrors `runcap handoff`'s completed-vs-remaining logic).
+  const runEnds = events.filter((e) => e.type === 'run_end');
+  const stopStep = runEnds.length ? runEnds[runEnds.length - 1].data?.detail?.step ?? null : null;
   const totals = zeroUsage();
   for (const s of steps) {
-    if (done.has(s.id)) continue;
+    if (done.has(s.id) && s.id !== stopStep) continue;
     for (const dim of DIMENSIONS) totals[dim] += s.demand?.[dim] ?? 0;
   }
   return totals;
@@ -116,6 +121,9 @@ export function windowDurationMs(window) {
 export function burnRate(events, durationMs = null) {
   const window = lastRunWindow(events) ?? events;
   const dur = durationMs ?? windowDurationMs(window);
+  // Usage is always the committed totals of the observation window, even
+  // when a durationMs override is given (the override only changes the
+  // wall-clock denominator, never the numerator).
   const totals = usageTotals(window);
   const out = {};
   for (const dim of DIMENSIONS) {
@@ -137,7 +145,10 @@ export function burnRate(events, durationMs = null) {
  *        recommended --cap-at covers usage + remaining demand + 20% headroom
  */
 export function projectRun({ events = [], caps = {}, usage = null, durationMs = null, remainingDemand = null } = {}) {
-  const burn = burnRate(events, durationMs);
+  // The burn rate always uses the observation window's own timestamps: a
+  // durationMs override changes the wall-clock frame the overrun/ETA are
+  // measured in, never the burn-rate denominator.
+  const burn = burnRate(events);
   const dur = durationMs !== null ? durationMs : burn.durationMs;
   const spentTotals = usage ?? burn.usage;
 
@@ -163,6 +174,8 @@ export function projectRun({ events = [], caps = {}, usage = null, durationMs = 
       etaMs = dur !== null ? round(dur + drainMs) : round(drainMs);
       // The binding dimension is the one that binds first: the smallest
       // drain time relative to the observed window (0 = already exhausted).
+      // Ties keep the earlier dimension (strict <), so the first dimension
+      // that binds wins deterministically.
       const ratio = dur && dur > 0 ? drainMs / dur : 0;
       if (ratio < bindingRatio) {
         bindingRatio = ratio;
@@ -248,15 +261,26 @@ export function renderBudgetSummary({ profile = null, events = [], caps = {}, us
     lines.push(`  ${dim}: spent ${d.spent} / cap ${cap} (remaining ${rem})`);
     if (d.cap !== null) {
       const hasProjection = d.projectedOverrunMs !== null || d.etaMs !== null;
-      // Only dimensions that actually burn get a projection line; the
-      // recommended --cap-at is always reported for capped dimensions.
+      // Only dimensions that actually burn get a projection line; a capped
+      // dimension that is not burning gets a plain "not burning" line with
+      // no invented --cap-at recommendation.
       if (hasProjection) {
         lines.push(
           `    burn ${d.burnPerMs}/ms, projected overrun ${formatDuration(d.projectedOverrunMs)}, ` +
             `ETA ${formatDuration(d.etaMs)}, recommended --cap-at ${proj.recommendedCapAt[dim] ?? 'unlimited'}`,
         );
       } else {
-        lines.push(`    recommended --cap-at ${proj.recommendedCapAt[dim] ?? 'unlimited'} (not burning)`);
+        // A capped dimension that is not burning gets a recommendation line
+        // only when there is something to recommend: with no recorded plan
+        // the cap-based fallback applies; with a plan that leaves no demand
+        // on this dimension, the plan already accounts for it and no line
+        // is printed (the run's work is done).
+        const need = remainingDemand ? remainingDemand[dim] ?? 0 : 0;
+        if (!remainingDemand || need > 0) {
+          lines.push(
+            `    recommended --cap-at ${proj.recommendedCapAt[dim] ?? 'unlimited'} (not burning)`,
+          );
+        }
       }
     }
   }

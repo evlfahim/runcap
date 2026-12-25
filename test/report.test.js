@@ -160,6 +160,11 @@ test('projectRun projects an overrun when the cap would be exceeded', () => {
 
 test('remainingPlanDemand sums the demand of un-checkpointed steps', () => {
   const events = syntheticRun({ steps: 3, perStep: 400 });
+  // step-2 never checkpoints: drop its step_done event.
+  const doneIdx = events.findIndex(
+    (e) => e.type === 'step_done' && e.data.step === 'step-2',
+  );
+  events.splice(doneIdx, 1);
   // The plan is recorded *before* the run: step-2 never checkpoints.
   events.unshift(
     ev(0, new Date(-10).toISOString(), 'plan', {
@@ -220,7 +225,7 @@ test('renderBudgetSummary golden output is byte-stable', () => {
   const golden = [
     'budget profile "golden":',
     '  tokens: spent 1200 / cap 1200 (remaining 0)',
-    '    burn 40/ms, projected overrun 0ms, ETA 0ms, recommended --cap-at 1440',
+    '    burn 40/ms, projected overrun 0ms, ETA 30ms, recommended --cap-at 1440',
     '  timeMs: spent 30 / cap unlimited (remaining unlimited)',
     '  files: spent 0 / cap 20 (remaining 20)',
     '    recommended --cap-at 24 (not burning)',
@@ -290,7 +295,10 @@ test('status without a run still reports state (no projection lines)', () =>
   withProject((dir) => {
     run(['init'], dir);
     const out = run(['status'], dir);
-    assert.match(out, /^status: 0 run\(s\), last exit: none, 0 checkpointed step\(s\), kill requested: false$/);
+    assert.match(
+      out.trimEnd(),
+      /^status: 0 run\(s\), last exit: none, 0 checkpointed step\(s\), kill requested: false$/,
+    );
     assert.equal(out.trimEnd().split('\n').length, 1, 'no projection lines before any run');
     const j = runJson(['status'], dir);
     assert.equal(j.projection.durationMs, null);
