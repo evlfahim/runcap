@@ -111,20 +111,23 @@ test('loadBudget: reads profiles from runcap.json and selects the active profile
 test('loadBudget: readable errors for missing file, bad JSON, unknown profile, bad dimension', () => {
   const dir = tempDir();
   try {
-    assert.throws(() => loadBudget({ dir }), /no runcap.json found/);
+    assert.throws(() => loadBudget({ dir }), /no runcap\.json found/);
 
     writeFileSync(join(dir, 'runcap.json'), '{ not json');
     assert.throws(() => loadBudget({ dir }), /not valid JSON/);
 
     writeFileSync(join(dir, 'runcap.json'), JSON.stringify({ profiles: { strict: { tokens: 1 } } }));
-    assert.throws(() => loadBudget({ dir }), /profile 'default' not found/);
-    assert.throws(() => loadBudget({ dir, profile: 'nope' }), /profile 'nope' not found .*available: strict/);
+    // The active profile defaults to 'default', which the file does not
+    // define — the error names the offending key.
+    assert.throws(() => loadBudget({ dir }), /'profile' names 'default' but profiles defines 'strict'/);
+    // A --profile override bypasses the file's active-profile check.
+    assert.throws(() => loadBudget({ dir, profile: 'nope' }), /profile 'nope' not found \(available: 'strict'\)/);
 
     writeFileSync(
       join(dir, 'runcap.json'),
       JSON.stringify({ profile: 'x', profiles: { x: { dollars: 3 } } }),
     );
-    assert.throws(() => loadBudget({ dir }), /unknown budget dimension 'dollars'/);
+    assert.throws(() => loadBudget({ dir }), /unknown key 'dollars'/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

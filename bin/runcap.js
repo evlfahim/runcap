@@ -42,6 +42,11 @@ import {
   renderBudgetSummary,
   formatDuration,
   DIMENSIONS,
+  presetConfig,
+  validateConfig,
+  loadConfig,
+  blastRadius,
+  PRESET_NAMES,
 } from '../src/api.js';
 
 const here = fileURLToPath(import.meta.url);
@@ -78,6 +83,7 @@ Global flags:
   --json               machine-readable output
   --dir, -C <dir>      project directory (default: cwd)
   --profile <name>     budget profile from runcap.json
+  --preset <name>      init: preset to scaffold (cheap | strict | unlimited)
   --steps <n>          fake provider: number of steps (default 3)
   --tokens <n>         fake provider: tokens per step (default 400)
   --write-files        fake provider: write one file per step
@@ -103,6 +109,7 @@ function parseArgs(argv) {
     else if (a === '--write-files') flags.writeFiles = true;
     else if (a === '--dir' || a === '-C') flags.dir = argv[++i];
     else if (a === '--profile') flags.profile = argv[++i];
+    else if (a === '--preset') flags.preset = argv[++i];
     else if (a === '--steps') flags.steps = Number(argv[++i]);
     else if (a === '--tokens') flags.tokens = Number(argv[++i]);
     else positional.push(a);
@@ -192,12 +199,23 @@ function cmdInit(ctx, flags) {
   if (existsSync(ctx.configPath) && !flags.force) {
     throw new Error(`${CONFIG_NAME} already exists in ${ctx.dir} (use --force to overwrite)`);
   }
-  const config = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
+  let config;
+  if (flags.preset !== undefined) {
+    config = presetConfig({ preset: flags.preset });
+  } else {
+    config = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
+  }
+  // Validate before writing: a preset (or a hand-edited default) that does
+  // not satisfy the schema fails with a readable message instead of landing
+  // a broken file on disk.
+  validateConfig(config, CONFIG_NAME);
   writeFileSync(ctx.configPath, `${JSON.stringify(config, null, 2)}\n`);
   emit(
     ctx,
-    { ok: true, path: ctx.configPath, config },
-    `wrote ${ctx.configPath} (profile "${config.profile}")`,
+    { ok: true, path: ctx.configPath, preset: flags.preset ?? null, config },
+    `wrote ${ctx.configPath} (profile "${config.profile}"` +
+      (flags.preset !== undefined ? `, preset "${flags.preset}"` : '') +
+      ')',
   );
   return 0;
 }
@@ -211,7 +229,10 @@ function buildRun(ctx, flags) {
   const ledger = openLedger(ctx);
   const checkpoint = createCheckpoint({ ledger });
   const reserver = createReserver({ budget });
-  const workspace = createWorkspace({ root: ctx.dir });
+  // Blast radius comes from the active runcap.json profile (allow/deny globs,
+  // maxFiles, maxBytesPerFile); unlimited keys become Infinity.
+  const br = blastRadius(budget.blastRadius);
+  const workspace = createWorkspace({ root: ctx.dir, ...br });
   const model = createFakeProvider({
     steps: flags.steps ?? 3,
     perStep: { tokens: flags.tokens ?? 400 },
@@ -374,13 +395,14 @@ function lastWorkspaceBefore(ledger) {
   return null;
 }
 
-function cmdDiff(ctx) {
+function cmdDiff(ctx, flags) {
   const ledger = openLedger(ctx);
   const before = lastWorkspaceBefore(ledger);
   if (!before) {
     throw new Error('no workspace_before snapshot in the ledger — run `runcap run` first');
   }
-  const workspace = createWorkspace({ root: ctx.dir });
+  const budget = loadBudgetOr(ctx, flags);
+  const workspace = createWorkspace({ root: ctx.dir, ...blastRadius(budget.blastRadius) });
   const d = workspace.diff(before);
   emit(ctx, { ok: true, diff: d, text: renderDiff(d) }, renderDiff(d));
   return 0;
@@ -438,6 +460,17 @@ function cmdHandoff(ctx, flags) {
     (id) => !doneSet.has(id) || id === stopStep,
   );
 
+  // The active profile's blast radius, so the handoff can report the caps
+  // the run was held to (null when no runcap.json exists).
+  let blast = null;
+  try {
+    const cfg = loadConfig({ dir: ctx.dir });
+    const profileName = flags.profile ?? cfg.profile ?? 'default';
+    blast = blastRadius(cfg.profiles[profileName]);
+  } catch {
+    blast = null;
+  }
+
   let budget = null;
   try {
     budget = loadBudgetOr(ctx, flags).toJSON();
@@ -446,7 +479,17 @@ function cmdHandoff(ctx, flags) {
   }
 
   const before = lastWorkspaceBefore(ledger);
-  const workspace = createWorkspace({ root: ctx.dir, ignore: [HANDOFF_NAME] });
+  let workspace = null;
+  try {
+    const budget = loadBudgetOr(ctx, flags);
+    workspace = createWorkspace({
+      root: ctx.dir,
+      ignore: [HANDOFF_NAME],
+      ...blastRadius(budget.blastRadius),
+    });
+  } catch {
+    workspace = createWorkspace({ root: ctx.dir, ignore: [HANDOFF_NAME] });
+  }
   const diff = before ? workspace.diff(before) : null;
 
   const lines = [];
@@ -496,6 +539,13 @@ function cmdHandoff(ctx, flags) {
   } else {
     lines.push(`(no ${CONFIG_NAME} found — usage only)`);
     for (const dim of DIMENSIONS) lines.push(`- ${dim}: ${usage[dim]}`);
+  }
+  if (blast) {
+    const fmt = (v) => (v === Infinity ? 'unlimited' : v);
+    lines.push('');
+    lines.push(`Blast radius: allow ${blast.allow.length ? blast.allow.join(', ') : '(none)'}, ` +
+      `deny ${blast.deny.length ? blast.deny.join(', ') : '(none)'}, ` +
+      `maxFiles ${fmt(blast.maxFiles)}, maxBytesPerFile ${fmt(blast.maxBytesPerFile)}.`);
   }
   lines.push('');
   lines.push('## Diff stat');
@@ -563,6 +613,7 @@ function cmdHandoff(ctx, flags) {
       exitReason: lastRunEnd?.data?.reason ?? null,
       completed,
       remaining: remainingSteps,
+      blastRadius: blast,
       diffStat: diff ? diff.totals : null,
     },
     `wrote ${path} (${Buffer.byteLength(content)} bytes)`,

@@ -11,6 +11,19 @@ export const API_VERSION = 1;
 
 export { createLedger } from './ledger.js';
 export {
+  CONFIG_NAME,
+  CAP_DIMENSIONS,
+  PROFILE_KEYS,
+  TOP_KEYS,
+  PRICING_KEYS,
+  PRESETS,
+  PRESET_NAMES,
+  presetConfig,
+  validateConfig,
+  loadConfig,
+  blastRadius,
+} from './config.js';
+export {
   createBudget,
   loadBudget,
   priceUsage,

@@ -24,8 +24,8 @@
  * preflight(step, remaining) is pure: it never mutates its arguments and
  * returns { verdict: 'admit' | 'trim' | 'refuse', reason, step }.
  */
-import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { loadConfig, blastRadius as blastRadiusOf, PROFILE_KEYS } from './config.js';
 
 export const DIMENSIONS = ['tokens', 'timeMs', 'files', 'bytes', 'toolCalls'];
 
@@ -52,6 +52,9 @@ function normalizeCaps(raw, where) {
     caps[dim] = normalizeCap(raw[dim], dim, where);
   }
   for (const key of Object.keys(raw)) {
+    // Blast-radius keys (allow/deny/maxFiles/maxBytesPerFile) are validated
+    // by src/config.js, not by the cap normalizer.
+    if (PROFILE_KEYS.includes(key)) continue;
     if (!DIMENSIONS.includes(key)) {
       throw new Error(`budget: unknown budget dimension '${key}' in ${where} (expected one of ${DIMENSIONS.join(', ')})`);
     }
@@ -71,8 +74,16 @@ function zeroUsage() {
  * @param {object} [opts.usage] starting usage (defaults to zeros)
  * @param {object} [opts.pricing] model -> { inputPer1k, outputPer1k, currency }
  * @param {string} [opts.profile] profile name (for reporting)
+ * @param {object} [opts.blastRadius] { allow, deny, maxFiles, maxBytesPerFile }
+ *        blast-radius settings from the runcap.json profile (Infinity = unlimited)
  */
-export function createBudget({ caps = {}, usage = {}, pricing = {}, profile = null } = {}) {
+export function createBudget({
+  caps = {},
+  usage = {},
+  pricing = {},
+  profile = null,
+  blastRadius: br = {},
+} = {}) {
   const normalized = normalizeCaps(caps, 'caps');
   const spent = { ...zeroUsage(), ...usage };
   for (const dim of DIMENSIONS) {
@@ -85,6 +96,12 @@ export function createBudget({ caps = {}, usage = {}, pricing = {}, profile = nu
     profile,
     caps: { ...normalized },
     pricing: { ...pricing },
+    blastRadius: {
+      allow: [...(br.allow ?? [])],
+      deny: [...(br.deny ?? [])],
+      maxFiles: br.maxFiles ?? Infinity,
+      maxBytesPerFile: br.maxBytesPerFile ?? Infinity,
+    },
 
     /** Remaining headroom per dimension (Infinity when unlimited). */
     remaining() {
@@ -181,45 +198,34 @@ export function jsonSafeUsage(u = {}) {
 }
 
 /**
- * Load a budget from runcap.json in `dir` (default: cwd).
+ * Load a budget from runcap.json in `dir` (default: cwd). The file is parsed
+ * and validated by src/config.js, so a malformed config fails with a readable
+ * message naming the offending key.
  *
  * @param {object} [opts]
  * @param {string} [opts.dir]      directory containing runcap.json
  * @param {string} [opts.profile]  override the profile selected in the file
  */
 export function loadBudget({ dir = '.', profile } = {}) {
+  const config = loadConfig({ dir, profile });
   const configPath = join(dir, 'runcap.json');
-  if (!existsSync(configPath)) {
-    throw new Error(`budget: no runcap.json found in ${dir}`);
-  }
-  let config;
-  try {
-    config = JSON.parse(readFileSync(configPath, 'utf8'));
-  } catch (err) {
-    throw new Error(`budget: ${configPath} is not valid JSON: ${err.message}`);
-  }
-  if (typeof config !== 'object' || config === null || Array.isArray(config)) {
-    throw new Error(`budget: ${configPath} must contain an object`);
-  }
 
-  const profiles = config.profiles ?? {};
-  if (typeof profiles !== 'object' || Array.isArray(profiles)) {
-    throw new Error(`budget: 'profiles' in ${configPath} must be an object`);
-  }
   const profileName = profile ?? config.profile ?? 'default';
-  if (!Object.prototype.hasOwnProperty.call(profiles, profileName)) {
+  if (!Object.prototype.hasOwnProperty.call(config.profiles, profileName)) {
     throw new Error(
-      `budget: profile '${profileName}' not found in ${configPath} (available: ${Object.keys(profiles).join(', ') || 'none'})`,
+      `budget: profile '${profileName}' not found in ${configPath} (available: ${Object.keys(config.profiles).join(', ') || 'none'})`,
     );
   }
 
-  const caps = normalizeCaps(profiles[profileName], `profiles.${profileName}`);
+  const caps = normalizeCaps(config.profiles[profileName], `profiles.${profileName}`);
   const pricing = config.pricing ?? {};
-  if (typeof pricing !== 'object' || Array.isArray(pricing)) {
-    throw new Error(`budget: 'pricing' in ${configPath} must be an object`);
-  }
 
-  return createBudget({ caps, pricing, profile: profileName });
+  return createBudget({
+    caps,
+    pricing,
+    profile: profileName,
+    blastRadius: blastRadiusOf(config.profiles[profileName]),
+  });
 }
 
 /**

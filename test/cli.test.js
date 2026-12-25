@@ -71,6 +71,80 @@ test('init refuses to overwrite without --force', () => {
   });
 });
 
+test('init --preset scaffolds the cheap / strict / unlimited presets', () =>
+  withProject((dir) => {
+    for (const [preset, expect] of [
+      ['cheap', { tokens: 5000, files: 5 }],
+      ['strict', { tokens: 50000, files: 20 }],
+      ['unlimited', { tokens: null, files: null }],
+    ]) {
+      const sub = mkdtempSync(join(tmpdir(), 'runcap-preset-'));
+      try {
+        const j = runJson(['init', '--preset', preset], sub);
+        assert.equal(j.ok, true);
+        assert.equal(j.preset, preset);
+        assert.equal(j.config.profile, preset);
+        const profile = j.config.profiles[preset];
+        assert.equal(profile.tokens, expect.tokens);
+        assert.equal(profile.files, expect.files);
+        // The written file is valid JSON with the same shape.
+        const onDisk = JSON.parse(readFileSync(join(sub, 'runcap.json'), 'utf8'));
+        assert.equal(onDisk.profile, preset);
+        assert.deepEqual(onDisk.profiles[preset], profile);
+        // The preset config loads as a budget.
+        const b = runJson(['budget'], sub);
+        assert.equal(b.budget.profile, preset);
+      } finally {
+        rmSync(sub, { recursive: true, force: true });
+      }
+    }
+  }));
+
+test('init --preset rejects an unknown preset with a readable message', () => {
+  withProject((dir) => {
+    let code = 0;
+    let stderr = '';
+    try {
+      run(['init', '--preset', 'generous'], dir);
+    } catch (err) {
+      code = err.status;
+      stderr = err.stderr;
+    }
+    assert.equal(code, 1);
+    assert.match(stderr, /unknown preset 'generous'/);
+    assert.match(stderr, /cheap, strict, unlimited/);
+  });
+});
+
+test('a malformed runcap.json fails with a readable message naming the key', () =>
+  withProject((dir) => {
+    writeFileSync(join(dir, 'runcap.json'), JSON.stringify({ profiles: { default: { tokens: 'lots' } } }));
+    let code = 0;
+    let stderr = '';
+    try {
+      run(['budget'], dir);
+    } catch (err) {
+      code = err.status;
+      stderr = err.stderr;
+    }
+    assert.equal(code, 1);
+    assert.match(stderr, /profiles\.default\.tokens must be a number >= 0 or null/);
+    assert.match(stderr, /got "lots"/);
+
+    // Unknown top-level key: the offending key is reported.
+    writeFileSync(
+      join(dir, 'runcap.json'),
+      JSON.stringify({ profiles: { default: {} }, proflie: {} }),
+    );
+    let stderr2 = '';
+    try {
+      run(['budget'], dir);
+    } catch (err) {
+      stderr2 = err.stderr;
+    }
+    assert.match(stderr2, /unknown key 'proflie'/);
+  }));
+
 test('run executes a capped run and reports the exit reason as JSON', () =>
   withProject((dir) => {
     run(['init'], dir);

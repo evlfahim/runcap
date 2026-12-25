@@ -185,6 +185,7 @@ machine-readable output (a dashboard, CI job or editor can consume it):
 
 ```sh
 node bin/runcap.js init                      # scaffold runcap.json (--force to overwrite)
+node bin/runcap.js init --preset cheap       # cheap | strict | unlimited presets
 node bin/runcap.js run --steps 3 --tokens 400 --write-files
 node bin/runcap.js resume                    # replay checkpointed steps, re-run nothing
 node bin/runcap.js kill                      # graceful kill at the next checkpoint boundary
@@ -195,8 +196,43 @@ node bin/runcap.js budget                    # caps / usage / remaining per dime
 node bin/runcap.js replay                    # recorded tool calls (idempotency-keyed)
 ```
 
-Global flags: `--json`, `--dir/-C <d>`, `--profile <p>`, `--steps <n>`,
-`--tokens <n>`, `--write-files`, `--force`.
+Global flags: `--json`, `--dir/-C <d>`, `--profile <p>`, `--preset <p>` (init),
+`--steps <n>`, `--tokens <n>`, `--write-files`, `--force`.
+
+### runcap.json and presets
+
+`runcap init` scaffolds a `runcap.json`; `runcap init --preset <name>`
+scaffolds one of three presets (the profile name matches the preset):
+
+| preset | tokens | timeMs | files | bytes | toolCalls | blast radius |
+|---|---|---|---|---|---|---|
+| `cheap` | 5 000 | 120 000 | 5 | 50 000 | 10 | allow `src/**`, `test/**`, `*.md`; maxFiles 10 |
+| `strict` | 50 000 | 600 000 | 20 | 500 000 | 50 | allow `src/**`, `test/**`, `bin/**`, `*.md`; maxFiles 40 |
+| `unlimited` | — | — | — | — | — | no caps at all |
+
+The schema (every key optional except `profiles`; `null` means unlimited):
+
+```json
+{
+  "profile": "strict",
+  "profiles": {
+    "strict": {
+      "tokens": 50000, "timeMs": 300000, "files": 10,
+      "bytes": 200000, "toolCalls": 25,
+      "allow": ["src/**"], "deny": ["**/*.lock"],
+      "maxFiles": 20, "maxBytesPerFile": 100000
+    }
+  },
+  "pricing": { "gpt-4o": { "inputPer1k": 0.005, "outputPer1k": 0.015, "currency": "USD" } }
+}
+```
+
+A malformed config fails with a readable message naming the offending key,
+e.g. `runcap.json: profiles.strict.tokens must be a number >= 0 or null
+(unlimited), got "lots"` or `runcap.json: unknown key 'proflie' (expected:
+profile, profiles, pricing)`. The blast-radius keys (`allow`, `deny`,
+`maxFiles`, `maxBytesPerFile`) are enforced by the workspace during `run`,
+`diff` and `handoff`.
 
 ### HANDOFF.md
 
@@ -268,6 +304,7 @@ budget profile "default":
 - `src/api.js` — versioned public API seam (CLI/CI/VS Code extension)
 - `src/ledger.js` — append-only JSONL ledger with snapshot compaction
 - `src/budget.js` — five-dimension budgets, runcap.json profiles, preflight gate
+- `src/config.js` — runcap.json schema, cheap/strict/unlimited presets, key-reporting validation
 - `src/reserve.js` — two-phase hold → commit → release with TTL expiry
 - `src/checkpoint.js` — step cursor + idempotent tool-call replay
 - `src/workspace.js` — file snapshots, diff classification, blast-radius gate
