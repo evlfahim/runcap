@@ -59,7 +59,8 @@ Commands:
   init                 scaffold runcap.json in the project directory
   run                  run a capped run (offline fake provider)
   resume               resume a killed/capped run from its checkpoint
-  kill                 request a graceful kill at the next checkpoint
+  kill                 request a graceful kill (drains at the next checkpoint boundary)
+                     kill --force  abandon the in-flight step instead
   handoff              write HANDOFF.md with diff, budget and open work
   diff                 render the diff of everything the run touched
   status               run state: exit reason, completed steps, usage
@@ -74,6 +75,7 @@ Global flags:
   --tokens <n>         fake provider: tokens per step (default 400)
   --write-files        fake provider: write one file per step
   --force              init: overwrite an existing runcap.json
+                     kill: forced kill (abandon the in-flight step)
 
 Other:
   --version, -v        print the runcap version and exit
@@ -222,6 +224,8 @@ async function cmdRun(ctx, flags) {
   // work without re-running the model.
   const plan = await model.plan();
   ledger.append('plan', { steps: plan.map((s) => ({ id: s.id, demand: s.demand ?? {} })) });
+  // A pending kill flag (set by `runcap kill` before the run) is honoured by
+  // the engine itself: it re-reads the ledger at every checkpoint boundary.
   const result = await engine.run();
   emit(
     ctx,
@@ -241,13 +245,16 @@ async function cmdResume(ctx, flags) {
 // kill
 // ---------------------------------------------------------------------------
 
-function cmdKill(ctx) {
+function cmdKill(ctx, flags) {
   const ledger = openLedger(ctx);
-  ledger.append('kill_requested', {});
+  const forced = Boolean(flags.force);
+  ledger.append(forced ? 'kill_forced' : 'kill_requested', { forced });
   emit(
     ctx,
-    { ok: true, killRequested: true },
-    'kill requested — the engine drains to the next checkpoint boundary',
+    { ok: true, killRequested: true, forced },
+    forced
+      ? 'forced kill — the in-flight step is abandoned at the next hold boundary'
+      : 'kill requested — the engine drains to the next checkpoint boundary',
   );
   return 0;
 }
@@ -275,6 +282,9 @@ function cmdStatus(ctx, flags) {
     .filter((e) => e.type === 'step_done')
     .map((e) => ({ step: e.data.step, index: e.data.index, seq: e.seq }));
   const killRequested = events.some((e) => e.type === 'kill_requested');
+  const killForced = events.some((e) => e.type === 'kill_forced');
+  // A forced kill is also a kill request.
+  const anyKill = killRequested || killForced;
   let budget = null;
   try {
     budget = loadBudgetOr(ctx, flags).toJSON();
@@ -288,7 +298,8 @@ function cmdStatus(ctx, flags) {
     lastExitReason: lastRunEnd ? lastRunEnd.data.reason : null,
     lastRunDetail: lastRunEnd ? lastRunEnd.data.detail : null,
     completedSteps,
-    killRequested,
+    killRequested: anyKill,
+    killForced,
     usage: usageTotals(events),
     budget,
   };
@@ -296,7 +307,8 @@ function cmdStatus(ctx, flags) {
     ctx,
     payload,
     `status: ${payload.runs} run(s), last exit: ${payload.lastExitReason ?? 'none'}, ` +
-      `${completedSteps.length} checkpointed step(s), kill requested: ${killRequested}`,
+      `${completedSteps.length} checkpointed step(s), kill requested: ${anyKill}` +
+      (killForced ? ' (forced)' : ''),
   );
   return 0;
 }

@@ -85,6 +85,44 @@ export function createEngine({
   }
 
   let killRequested = false;
+  let forcedKill = false;
+
+  /**
+   * Kill state, reconciled with the ledger.
+   *
+   * `runcap kill` may be issued from another process (the CLI appends a
+   * kill_requested event to the shared ledger), so the engine re-reads the
+   * ledger at every checkpoint boundary: a kill request that landed while a
+   * long step was running is honoured at the next boundary. Kill events are
+   * counted since the previous run_end — a kill consumed by an earlier run
+   * does not kill the next resume, but a kill issued before a run starts
+   * (kill, then run) is honoured at the first boundary.
+   *
+   * Forced kill (requestKill({ forced: true }) or a kill_forced ledger event)
+   * skips the boundary drain: the current step is abandoned mid-flight —
+   * its hold is released, its usage is NOT committed, and the step is not
+   * checkpointed, so a resumed run re-executes it from scratch.
+   */
+  function syncKillState(runStartSeq) {
+    const { events } = ledger.read();
+    // Baseline: the last run_end before this run started (0 when none).
+    let baseline = 0;
+    for (const ev of events) {
+      if (ev.type === 'run_end' && ev.seq < runStartSeq) baseline = ev.seq;
+    }
+    let forced = false;
+    let requested = false;
+    for (const ev of events) {
+      if (ev.seq <= baseline) continue;
+      if (ev.type === 'kill_requested') requested = true;
+      else if (ev.type === 'kill_forced') {
+        forced = true;
+        requested = true;
+      }
+    }
+    forcedKill = forced;
+    if (requested) killRequested = true;
+  }
 
   /**
    * Tool hook exposed to the model: runs a tool exactly once per (name, args).
@@ -145,7 +183,8 @@ export function createEngine({
   async function run() {
     seedUsageFromLedger();
     const before = workspace ? workspace.snapshot() : null;
-    ledger.append('run_start', { at: new Date(now()).toISOString() });
+    const runStart = ledger.append('run_start', { at: new Date(now()).toISOString() });
+    syncKillState(runStart.seq);
 
     // The plan may be sync (array) or async (Promise) — providers that talk
     // to a remote model are async, the offline fake is sync.
@@ -170,9 +209,11 @@ export function createEngine({
 
       // Graceful kill: drain to the next checkpoint boundary, then exit. The
       // step the kill lands on is NOT consumed — a resumed run picks it up.
+      // The ledger is re-read at every boundary so a kill issued from another
+      // process (`runcap kill`) is honoured here.
       if (killRequested) {
         reason = 'killed';
-        detail = { atStep: step.id, index: i };
+        detail = { atStep: step.id, index: i, forced: forcedKill };
         break;
       }
 
@@ -219,6 +260,17 @@ export function createEngine({
         })) ?? {};
       const elapsed = now() - t0;
 
+      // 3b. Forced kill: the step was abandoned mid-flight. The hold is
+      //     released without spending, the step is not checkpointed, and the
+      //     run exits as killed — a resumed run re-executes this step.
+      syncKillState(runStart.seq);
+      if (forcedKill) {
+        reserver.release(hold.id);
+        reason = 'killed';
+        detail = { atStep: step.id, index: i, forced: true };
+        break;
+      }
+
       // 4. Commit: settle the hold, clamped to the held demand. Wall-clock
       //    time is measured by the engine and never under-reported.
       const reported = out.usage ?? {};
@@ -259,7 +311,7 @@ export function createEngine({
       if (trimmed) {
         if (killRequested) {
           reason = 'killed';
-          detail = { atStep: step.id, index: i };
+          detail = { atStep: step.id, index: i, forced: forcedKill };
           break;
         }
         reason = 'capped';
@@ -311,14 +363,24 @@ export function createEngine({
     /** Structured exit reasons: done | capped | killed | refused | verify-failed. */
     EXIT_REASONS,
 
-    /** Request a graceful kill; the engine exits at the next checkpoint boundary. */
-    requestKill() {
+    /**
+     * Request a kill; the engine exits at the next checkpoint boundary.
+     *
+     * @param {object} [opts]
+     * @param {boolean} [opts.forced] forced kill: the in-flight step is
+     *        abandoned mid-run (hold released, usage not committed, step not
+     *        checkpointed) instead of draining to the boundary.
+     */
+    requestKill({ forced = false } = {}) {
       killRequested = true;
-      ledger.append('kill_requested', {});
-      return { killRequested: true };
+      if (forced) forcedKill = true;
+      ledger.append(forced ? 'kill_forced' : 'kill_requested', { forced });
+      return { killRequested: true, forced };
     },
 
     isKillRequested: () => killRequested,
+
+    isForcedKill: () => forcedKill,
 
     run,
   };

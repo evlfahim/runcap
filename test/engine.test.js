@@ -241,8 +241,140 @@ test('engine: graceful kill drains to the next checkpoint boundary', async () =>
   assert.equal(result.reason, 'killed');
   assert.equal(result.completed.length, 1); // step-0 checkpointed before the kill
   assert.equal(result.detail.atStep, 'step-1');
+  assert.equal(result.detail.forced, false);
   assert.equal(result.remainingSteps, 2);
   assert.ok(w.engine.isKillRequested());
+});
+
+test('engine: kill from another process is honoured at the next boundary', async () => {
+  // The CLI's `runcap kill` runs in a different process and only appends a
+  // kill_requested event to the shared ledger. The engine re-reads the ledger
+  // at every checkpoint boundary, so the kill lands while a long step is
+  // running and is honoured at the next boundary.
+  const model = fakeModel({ steps: 3 }).model;
+  const w = wire({ caps: { tokens: 1000 }, model });
+  const wrapped = {
+    plan: model.plan,
+    step(step, ctx) {
+      const out = model.step(step, ctx);
+      if (step.id === 'step-0') {
+        // Simulate the other process: append the kill event directly.
+        w.ledger.append('kill_requested', { forced: false });
+      }
+      return out;
+    },
+  };
+  const result = await w.engine.run();
+  assert.equal(result.reason, 'killed');
+  assert.equal(result.completed.length, 1); // step-0 checkpointed, then drained
+  assert.equal(result.detail.atStep, 'step-1');
+  assert.equal(result.detail.forced, false);
+});
+
+test('engine: forced kill abandons the in-flight step mid-run', async () => {
+  // A forced kill skips the boundary drain: the long-running step is
+  // abandoned — its hold is released, its usage is NOT committed, and the
+  // step is not checkpointed.
+  const model = fakeModel({ steps: 3 }).model;
+  let engineRef = null;
+  const wrapped = {
+    plan: model.plan,
+    step(step, ctx) {
+      const out = model.step(step, ctx);
+      if (step.id === 'step-1') engineRef.requestKill({ forced: true });
+      return out;
+    },
+  };
+  const w = wire({ caps: { tokens: 1000 }, model: wrapped });
+  engineRef = w.engine;
+  const result = await w.engine.run();
+  assert.equal(result.reason, 'killed');
+  assert.equal(result.detail.forced, true);
+  assert.equal(result.detail.atStep, 'step-1');
+  // step-0 checkpointed; step-1 abandoned mid-flight (not checkpointed).
+  assert.equal(result.completed.length, 1);
+  assert.equal(result.completed[0].id, 'step-0');
+  // Only step-0's usage was committed — the abandoned step spent nothing.
+  assert.equal(result.budget.usage.tokens, 400);
+  assert.ok(w.engine.isForcedKill());
+});
+
+test('engine: forced kill from the ledger abandons the in-flight step', async () => {
+  const model = fakeModel({ steps: 3 }).model;
+  const w = wire({ caps: { tokens: 1000 }, model });
+  const wrapped = {
+    plan: model.plan,
+    step(step, ctx) {
+      const out = model.step(step, ctx);
+      if (step.id === 'step-1') {
+        // Another process forced the kill while this step was running.
+        w.ledger.append('kill_forced', { forced: true });
+      }
+      return out;
+    },
+  };
+  const result = await w.engine.run();
+  assert.equal(result.reason, 'killed');
+  assert.equal(result.detail.forced, true);
+  assert.equal(result.completed.length, 1);
+  assert.equal(result.budget.usage.tokens, 400);
+});
+
+test('engine: a kill consumed by an earlier run does not kill the resume', async () => {
+  // Run 1: killed at step-1. Run 2 (resume): the kill event predates the
+  // previous run_end, so the resumed run completes the plan.
+  const model = fakeModel({ steps: 3 }).model;
+  const dir = makeTempDir();
+  const ledger = createLedger({ dir: join(dir, '.runcap') });
+  const budget = createBudget({ caps: { tokens: 1000 } });
+  const reserver = createReserver({ budget });
+  const checkpoint = createCheckpoint({ ledger });
+
+  let engineRef = null;
+  const wrapped = {
+    plan: model.plan,
+    step(step, ctx) {
+      const out = model.step(step, ctx);
+      if (step.id === 'step-0' && engineRef) engineRef.requestKill();
+      return out;
+    },
+  };
+  const engine = createEngine({ budget, ledger, checkpoint, reserver, model: wrapped });
+  engineRef = engine;
+  const first = await engine.run();
+  assert.equal(first.reason, 'killed');
+  assert.equal(first.completed.length, 1);
+
+  // Resume with a fresh engine over the same ledger: the kill was consumed.
+  const budget2 = createBudget({ caps: { tokens: 1000 } });
+  const reserver2 = createReserver({ budget: budget2 });
+  const checkpoint2 = createCheckpoint({ ledger });
+  const engine2 = createEngine({ budget: budget2, ledger, checkpoint: checkpoint2, reserver: reserver2, model });
+  const second = await engine2.run();
+  assert.equal(second.reason, 'done');
+  assert.equal(second.completed.length, 3);
+});
+
+test('engine: a kill issued before the run is honoured at the first boundary', async () => {
+  // `runcap kill` then `runcap run` in separate processes: the pending kill
+  // flag stops the run at the first checkpoint boundary.
+  const dir = makeTempDir();
+  const ledger = createLedger({ dir: join(dir, '.runcap') });
+  ledger.append('kill_requested', { forced: false });
+  const budget = createBudget({ caps: { tokens: 1000 } });
+  const reserver = createReserver({ budget });
+  const checkpoint = createCheckpoint({ ledger });
+  const engine = createEngine({
+    budget,
+    ledger,
+    checkpoint,
+    reserver,
+    model: fakeModel({ steps: 3 }).model,
+  });
+  const result = await engine.run();
+  assert.equal(result.reason, 'killed');
+  assert.equal(result.completed.length, 0); // stopped before any step ran
+  assert.equal(result.detail.atStep, 'step-0');
 });
 
 test('engine: resume skips checkpointed steps and replays tool calls', async () => {

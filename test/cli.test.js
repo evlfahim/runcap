@@ -122,8 +122,53 @@ test('kill records a kill request visible in status', () =>
     const j = runJson(['kill'], dir);
     assert.equal(j.ok, true);
     assert.equal(j.killRequested, true);
+    assert.equal(j.forced, false);
     const s = runJson(['status'], dir);
     assert.equal(s.killRequested, true);
+    assert.equal(s.killForced, false);
+  }));
+
+test('kill --force records a forced kill visible in status', () =>
+  withProject((dir) => {
+    run(['init'], dir);
+    const j = runJson(['kill', '--force'], dir);
+    assert.equal(j.ok, true);
+    assert.equal(j.killRequested, true);
+    assert.equal(j.forced, true);
+    const s = runJson(['status'], dir);
+    assert.equal(s.killRequested, true);
+    assert.equal(s.killForced, true);
+  }));
+
+test('a pending kill flag stops the next run at the first boundary', () =>
+  withProject((dir) => {
+    run(['init'], dir);
+    run(['kill'], dir);
+    // The kill was requested before any run: the engine honours it at the
+    // first checkpoint boundary, so no step executes.
+    const j = runJson(['run', '--steps', '3', '--tokens', '100'], dir);
+    assert.equal(j.reason, 'killed');
+    assert.equal(j.completed.length, 0);
+    assert.equal(j.detail.atStep, 'step-0');
+    assert.equal(j.detail.forced, false);
+    // The kill was consumed by this run: a resume completes the plan.
+    const r = runJson(['resume', '--steps', '3', '--tokens', '100'], dir);
+    assert.equal(r.reason, 'done');
+    assert.equal(r.completed.length, 3);
+  }));
+
+test('a forced kill flag abandons the in-flight step of the next run', () =>
+  withProject((dir) => {
+    run(['init'], dir);
+    run(['kill', '--force'], dir);
+    const j = runJson(['run', '--steps', '3', '--tokens', '100'], dir);
+    assert.equal(j.reason, 'killed');
+    assert.equal(j.detail.forced, true);
+    assert.equal(j.completed.length, 0);
+    assert.equal(j.detail.atStep, 'step-0');
+    // The abandoned step spent nothing: no usage events were committed.
+    const s = runJson(['status'], dir);
+    assert.equal(s.usage.tokens, 0);
   }));
 
 test('status reports run state with the expected JSON shape', () =>
