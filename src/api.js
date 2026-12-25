@@ -17,6 +17,7 @@ export {
   preflight,
   DIMENSIONS,
 } from './budget.js';
+export { createReserver } from './reserve.js';
 
 export function version() {
   return '0.1.0';
