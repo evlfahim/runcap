@@ -132,6 +132,28 @@ function loadBudgetOr(ctx, flags) {
   return loadBudget({ dir: ctx.dir, profile: flags.profile });
 }
 
+/**
+ * Load the budget and seed committed usage from the ledger, so `budget`,
+ * `status` and `handoff` report the same spend the engine priced against.
+ * Mirrors the engine's seedUsageFromLedger: a fresh budget starts at zero
+ * usage, and the ledger's usage events are the committed totals.
+ */
+function loadBudgetSeeded(ctx, flags) {
+  const budget = loadBudgetOr(ctx, flags);
+  const ledger = openLedger(ctx);
+  const { events } = ledger.read();
+  const totals = {};
+  for (const dim of DIMENSIONS) totals[dim] = 0;
+  for (const ev of events) {
+    if (ev.type !== 'usage') continue;
+    for (const dim of DIMENSIONS) totals[dim] += ev.data.usage?.[dim] ?? 0;
+  }
+  if (DIMENSIONS.some((d) => totals[d] > 0)) {
+    budget.spend(totals);
+  }
+  return budget;
+}
+
 function emit(ctx, payload, text) {
   if (ctx.json) {
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
@@ -280,7 +302,7 @@ function cmdStatus(ctx, flags) {
 // ---------------------------------------------------------------------------
 
 function cmdBudget(ctx, flags) {
-  const budget = loadBudgetOr(ctx, flags);
+  const budget = loadBudgetSeeded(ctx, flags);
   const snap = budget.toJSON();
   const lines = [`budget profile "${snap.profile}":`];
   for (const dim of DIMENSIONS) {
@@ -363,7 +385,7 @@ function cmdHandoff(ctx, flags) {
   }
 
   const before = lastWorkspaceBefore(ledger);
-  const workspace = createWorkspace({ root: ctx.dir });
+  const workspace = createWorkspace({ root: ctx.dir, ignore: [HANDOFF_NAME] });
   const diff = before ? workspace.diff(before) : null;
 
   const lines = [];

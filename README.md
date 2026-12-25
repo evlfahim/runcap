@@ -156,9 +156,29 @@ node bin/runcap.js --version
 node bin/runcap.js --help
 ```
 
+## CLI
+
+`bin/runcap.js` ships every subcommand, and `--json` on any command prints
+machine-readable output (a dashboard, CI job or editor can consume it):
+
+```sh
+node bin/runcap.js init                      # scaffold runcap.json (--force to overwrite)
+node bin/runcap.js run --steps 3 --tokens 400 --write-files
+node bin/runcap.js resume                    # replay checkpointed steps, re-run nothing
+node bin/runcap.js kill                      # graceful kill at the next checkpoint boundary
+node bin/runcap.js handoff                   # write HANDOFF.md (idempotent)
+node bin/runcap.js diff                      # diff of everything the run touched
+node bin/runcap.js status                    # exit reason, completed steps, usage
+node bin/runcap.js budget                    # caps / usage / remaining per dimension
+node bin/runcap.js replay                    # recorded tool calls (idempotency-keyed)
+```
+
+Global flags: `--json`, `--dir/-C <d>`, `--profile <p>`, `--steps <n>`,
+`--tokens <n>`, `--write-files`, `--force`.
+
 ## Layout
 
-- `bin/runcap.js` — CLI entry point (subcommands arrive in step 9)
+- `bin/runcap.js` — CLI entry point (init, run, resume, kill, handoff, diff, status, budget, replay)
 - `src/api.js` — versioned public API seam (CLI/CI/VS Code extension)
 - `src/ledger.js` — append-only JSONL ledger with snapshot compaction
 - `src/budget.js` — five-dimension budgets, runcap.json profiles, preflight gate

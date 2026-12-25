@@ -100,6 +100,9 @@ function walk(root, ignore, out, prefix) {
       if (ignore.has(ent.name)) continue;
       walk(root, ignore, out, rel);
     } else if (ent.isFile()) {
+      // `ignore` may also name files to skip (e.g. HANDOFF.md, so a handoff
+      // diff stays stable across re-runs).
+      if (ignore.has(ent.name)) continue;
       out[rel] = hashFile(join(root, rel));
     }
     // symlinks and other entry types are ignored

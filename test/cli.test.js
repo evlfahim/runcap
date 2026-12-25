@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = fileURLToPath(import.meta.url);
-const bin = join(here, '..', 'bin', 'runcap.js');
+const bin = join(here, '..', '..', 'bin', 'runcap.js');
 
 function makeProject() {
   return mkdtempSync(join(tmpdir(), 'runcap-cli-'));
@@ -218,7 +218,7 @@ test('every subcommand accepts --json and prints parseable JSON', () =>
     run(['init'], dir);
     run(['run', '--steps', '1', '--tokens', '10'], dir);
     for (const cmd of ['init', 'run', 'resume', 'kill', 'handoff', 'diff', 'status', 'budget', 'replay']) {
-      const j = runJson([cmd], dir);
+      const j = runJson(cmd === 'init' ? ['init', '--force'] : [cmd], dir);
       assert.equal(j.ok, true, `${cmd} --json must carry ok: true`);
       assert.equal(typeof j, 'object');
     }
