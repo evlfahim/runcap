@@ -264,11 +264,20 @@ test('engine: kill from another process is honoured at the next boundary', async
       return out;
     },
   };
-  const result = await w.engine.run();
+  // Re-wire the engine over the wrapped model (the ledger is shared).
+  const engine = createEngine({
+    budget: w.budget,
+    ledger: w.ledger,
+    checkpoint: w.checkpoint,
+    reserver: w.reserver,
+    model: wrapped,
+  });
+  const result = await engine.run();
   assert.equal(result.reason, 'killed');
   assert.equal(result.completed.length, 1); // step-0 checkpointed, then drained
   assert.equal(result.detail.atStep, 'step-1');
   assert.equal(result.detail.forced, false);
+  assert.ok(engine.isKillRequested());
 });
 
 test('engine: forced kill abandons the in-flight step mid-run', async () => {
@@ -313,11 +322,20 @@ test('engine: forced kill from the ledger abandons the in-flight step', async ()
       return out;
     },
   };
-  const result = await w.engine.run();
+  // Re-wire the engine over the wrapped model (the ledger is shared).
+  const engine = createEngine({
+    budget: w.budget,
+    ledger: w.ledger,
+    checkpoint: w.checkpoint,
+    reserver: w.reserver,
+    model: wrapped,
+  });
+  const result = await engine.run();
   assert.equal(result.reason, 'killed');
   assert.equal(result.detail.forced, true);
   assert.equal(result.completed.length, 1);
   assert.equal(result.budget.usage.tokens, 400);
+  assert.ok(engine.isForcedKill());
 });
 
 test('engine: a kill consumed by an earlier run does not kill the resume', async () => {
@@ -346,7 +364,9 @@ test('engine: a kill consumed by an earlier run does not kill the resume', async
   assert.equal(first.completed.length, 1);
 
   // Resume with a fresh engine over the same ledger: the kill was consumed.
-  const budget2 = createBudget({ caps: { tokens: 1000 } });
+  // The cap is raised so the resumed run can complete the plan (run 1 spent
+  // 400 of the 1000-token cap; 3 steps × 400 need 1200 total).
+  const budget2 = createBudget({ caps: { tokens: 1200 } });
   const reserver2 = createReserver({ budget: budget2 });
   const checkpoint2 = createCheckpoint({ ledger });
   const engine2 = createEngine({ budget: budget2, ledger, checkpoint: checkpoint2, reserver: reserver2, model });

@@ -156,6 +156,28 @@ node bin/runcap.js --version
 node bin/runcap.js --help
 ```
 
+## Engine
+
+`src/engine.js` (exposed as `createEngine` from `src/api.js`) drives the
+plan → step → verify → checkpoint loop and ends with a structured exit
+reason: `done | capped | killed | refused | verify-failed`.
+
+### Kill semantics
+
+- **Graceful kill** — `engine.requestKill()` (or `runcap kill`, which appends
+  a `kill_requested` event to the shared ledger) sets a flag. The engine
+  re-reads the ledger at every checkpoint boundary, so a kill issued from
+  another process while a long step is running is honoured at the next
+  boundary: the in-flight step finishes and checkpoints, then the run exits
+  with reason `killed`. A resumed run picks up at the unconsumed step.
+- **Forced kill** — `requestKill({ forced: true })` (or `runcap kill --force`,
+  a `kill_forced` ledger event) skips the boundary drain: the in-flight step
+  is abandoned mid-run — its hold is released, its usage is NOT committed,
+  and the step is not checkpointed, so a resume re-executes it from scratch.
+- **Consumption** — kill events are counted since the previous `run_end`, so
+  a kill consumed by one run does not kill the next resume, while a kill
+  issued before a run starts is honoured at the first boundary.
+
 ## CLI
 
 `bin/runcap.js` ships every subcommand, and `--json` on any command prints
