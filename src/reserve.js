@@ -92,6 +92,7 @@ export function createReserver({ budget, defaultTtlMs = 60_000, now = () => Date
       }
       let held = 0;
       for (const hold of holds.values()) {
+        if (hold.committed) continue; // committed holds are spend, not headroom
         held += hold.demand[dim];
       }
       avail[dim] = Math.max(0, rem[dim] - held);
@@ -142,7 +143,9 @@ export function createReserver({ budget, defaultTtlMs = 60_000, now = () => Date
       if (!hold) throw new Error(`reserve: unknown hold '${id}'`);
       if (hold.committed) throw new Error(`reserve: hold '${id}' already committed`);
 
-      const settled = normalizeDemand(actual, 'actual');
+      // No actual given: settle at the full held demand.
+      const hasActual = Object.keys(actual).length > 0;
+      const settled = hasActual ? normalizeDemand(actual, 'actual') : { ...hold.demand };
       for (const dim of DIMENSIONS) {
         if (settled[dim] > hold.demand[dim]) {
           throw new Error(
@@ -152,8 +155,7 @@ export function createReserver({ budget, defaultTtlMs = 60_000, now = () => Date
       }
 
       budget.spend(settled);
-      hold.committed = true;
-      holds.delete(id);
+      hold.committed = true; // keep the record so a double commit is detectable
       return { id, spent: { ...settled }, remaining: budget.remaining() };
     },
 
@@ -173,12 +175,14 @@ export function createReserver({ budget, defaultTtlMs = 60_000, now = () => Date
     /** Live (unexpired, uncommitted) holds, oldest-expiry first. */
     holds() {
       sweep();
-      return [...holds.values()].map((h) => ({
-        id: h.id,
-        label: h.label,
-        demand: { ...h.demand },
-        expiresAt: h.expiresAt,
-      }));
+      return [...holds.values()]
+        .filter((h) => !h.committed)
+        .map((h) => ({
+          id: h.id,
+          label: h.label,
+          demand: { ...h.demand },
+          expiresAt: h.expiresAt,
+        }));
     },
 
     /** Headroom after live holds (Infinity per unlimited dimension). */

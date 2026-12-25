@@ -7,11 +7,12 @@ touched. Zero runtime dependencies, Node 18+.
 
 ## Status
 
-Step 1 scaffold + step 2 ledger + step 3 budgets: repo layout, CLI entry
-point, node:test runner, the crash-safe append-only JSONL ledger
-(`src/ledger.js`), and the five-dimension budget engine with preflight
-admission control (`src/budget.js`). Checkpoints, engine and the rest of the
-subcommands land in later steps.
+Step 1 scaffold + step 2 ledger + step 3 budgets + step 4 reservations: repo
+layout, CLI entry point, node:test runner, the crash-safe append-only JSONL
+ledger (`src/ledger.js`), the five-dimension budget engine with preflight
+admission control (`src/budget.js`), and two-phase spend reservation
+(`src/reserve.js`). Checkpoints, engine and the rest of the subcommands land
+in later steps.
 
 ## Budgets
 
@@ -48,6 +49,32 @@ ledger.read();          // { events, lastSeq }
 ledger.compact();       // fold into snapshot.json
 ```
 
+## Reservations
+
+`src/reserve.js` (exposed as `createReserver` from `src/api.js`) implements
+two-phase spend so concurrent runs cannot oversell the same cap:
+
+1. `hold(demand, { ttlMs })` reserves headroom for a step. The hold counts
+   against remaining headroom immediately but is not yet spend. A demand that
+   does not fit is **refused** (verdict `'refuse'` with a reason), never
+   silently clamped — trimming is preflight's job.
+2. `commit(id, { actual })` turns a hold into real spend; `actual` may settle
+   for less than the held amount (the unused part is released back), and
+   omitting it settles at the full held demand.
+3. `release(id)` drops a hold without spending.
+
+Holds carry a TTL and are swept lazily on any read (plus an explicit
+`sweep()`), so a crashed run's reservations do not leak headroom forever.
+
+```js
+import { createBudget, createReserver } from './src/api.js';
+const budget = createBudget({ caps: { tokens: 1000 } });
+const res = createReserver({ budget });
+const h = res.hold({ tokens: 700 });          // { verdict: 'hold', id: 'h1', ... }
+res.hold({ tokens: 500 }).verdict;            // 'refuse' — only 300 headroom left
+res.commit(h.id);                             // spends 700 tokens
+```
+
 ## Run
 
 ```sh
@@ -62,5 +89,6 @@ node bin/runcap.js --help
 - `src/api.js` — versioned public API seam (CLI/CI/VS Code extension)
 - `src/ledger.js` — append-only JSONL ledger with snapshot compaction
 - `src/budget.js` — five-dimension budgets, runcap.json profiles, preflight gate
+- `src/reserve.js` — two-phase hold → commit → release with TTL expiry
 - `test/` — node:test suite
 - `.runcap/` — per-repo data directory (gitignored)

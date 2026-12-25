@@ -130,13 +130,13 @@ test('explicit sweep() drops only expired holds', () => {
   const res = createReserver({ budget, now: () => t });
 
   const short = res.hold({ tokens: 100 }, { ttlMs: 100 });
-  t = 150;
   const long = res.hold({ tokens: 100 }, { ttlMs: 10_000 });
 
+  t = 150;
   const swept = res.sweep();
   assert.equal(swept, 1);
   assert.deepEqual(res.holds().map((h) => h.id), [long.id]);
-  assert.equal(res.available().tokens, 800);
+  assert.equal(res.available().tokens, 900);
 });
 
 test('unknown / double operations throw readable errors', () => {
