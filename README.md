@@ -7,12 +7,12 @@ touched. Zero runtime dependencies, Node 18+.
 
 ## Status
 
-Step 1 scaffold + step 2 ledger + step 3 budgets + step 4 reservations: repo
-layout, CLI entry point, node:test runner, the crash-safe append-only JSONL
-ledger (`src/ledger.js`), the five-dimension budget engine with preflight
-admission control (`src/budget.js`), and two-phase spend reservation
-(`src/reserve.js`). Checkpoints, engine and the rest of the subcommands land
-in later steps.
+The engine is complete: crash-safe JSONL ledger, five-dimension budgets with
+preflight admission control, two-phase spend reservation, checkpointed
+resumable runs, kill semantics, workspace diff + hand-back, fake/HTTP model
+providers, and the full CLI (`init`, `run`, `resume`, `kill`, `handoff`,
+`diff`, `status`, `budget`, `replay`) with `--json` on every command.
+128/128 tests pass via `npm test`.
 
 ## Budgets
 
@@ -212,6 +212,55 @@ idempotent — re-running it produces byte-identical output. It contains:
 
 With `--json` it also returns `{ completed, remaining, diffStat, exitReason }`
 for editors and CI.
+
+### `runcap status` — burn rate, ETA and `--cap-at`
+
+`runcap status` reports the run state (exit reason, completed steps, kill
+flags, usage) plus a spend projection derived from the ledger's own
+timestamps:
+
+- **Burn rate** — per-dimension spend per millisecond of run wall-clock time
+  (`burn: tokens 400/ms, ...`), measured from the run window in the ledger.
+- **Binding dimension** — the dimension that hits its cap first at the
+  current burn rate.
+- **Projected overrun / ETA** — how many milliseconds past the run window the
+  binding dimension would take to exhaust its cap, and the resulting ETA for
+  the run to finish (`projection: binding dimension tokens — overrun 244ms,
+  ETA 250ms`).
+- **Recommended `--cap-at`** — the cap value at which the run would end
+  exactly at the ETA rather than overshooting, per dimension
+  (`recommended --cap-at: tokens 1440, ...`). Feed it back as
+  `runcap run --cap-at tokens=1440` (or edit the profile in `runcap.json`) to
+  make the next run finish on time.
+
+```sh
+node bin/runcap.js status          # human-readable projection
+node bin/runcap.js status --json   # full structured payload
+```
+
+The `--json` payload carries `{ runs, lastExitReason, completedSteps,
+killRequested, killForced, usage, budget: { profile, caps, usage, remaining },
+projection: { durationMs, burnPerMs, perDim: { <dim>: { cap, spent,
+remaining, burnPerMs, projectedOverrunMs, etaMs } } } }` — dimensions that
+are not burning report `null` overrun/ETA instead of invented numbers.
+
+### `runcap budget` — caps, usage and projection per dimension
+
+`runcap budget` renders the same projection as a per-dimension summary:
+spent / cap / remaining, and for each burning dimension its burn rate,
+projected overrun, ETA and recommended `--cap-at`. Dimensions with no
+planned demand on them print no projection line rather than a fabricated
+`--cap-at 0`.
+
+```text
+budget profile "default":
+  tokens: spent 1200 / cap 100000 (remaining 98800)
+    burn 400/ms, projected overrun 244ms, ETA 250ms, recommended --cap-at 1440
+  timeMs: spent 0 / cap 600000 (remaining 600000)
+  files: spent 0 / cap 20 (remaining 20)
+  bytes: spent 0 / cap 500000 (remaining 500000)
+  toolCalls: spent 0 / cap 50 (remaining 50)
+```
 
 ## Layout
 
