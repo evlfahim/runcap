@@ -86,14 +86,26 @@ export function createEngine({
 
   let killRequested = false;
 
-  /** Tool hook exposed to the model: runs a tool exactly once per (name, args). */
-  function runTool(name, args = {}) {
-    return checkpoint.runTool(name, args, () => {
-      if (!model.tools || typeof model.tools[name] !== 'function') {
-        throw new Error(`engine: no tool named '${name}' on the model`);
-      }
-      return model.tools[name](args);
-    });
+  /**
+   * Tool hook exposed to the model: runs a tool exactly once per (name, args).
+   *
+   * @param {string} name
+   * @param {object} [args]
+   * @param {() => any} [fn] the tool implementation. When omitted, the model's
+   *        own `tools[name]` is used — so a model may either register tools on
+   *        the handle or pass a closure per call.
+   */
+  function runTool(name, args = {}, fn = null) {
+    const impl =
+      typeof fn === 'function'
+        ? fn
+        : () => {
+            if (!model.tools || typeof model.tools[name] !== 'function') {
+              throw new Error(`engine: no tool named '${name}' on the model`);
+            }
+            return model.tools[name](args);
+          };
+    return checkpoint.runTool(name, args, impl);
   }
 
   /**
@@ -171,6 +183,9 @@ export function createEngine({
       // 2. Hold: reserve the (possibly trimmed) demand two-phase.
       const hold = reserver.hold(pf.step, { label: step.id });
       if (hold.verdict === 'refuse') {
+        // The preflight verdict was trim, but the trimmed demand still does
+        // not fit the headroom left after live holds — the cap boundary was
+        // reached mid-run.
         reason = 'capped';
         detail = { step: step.id, index: i, reserve: hold.reason };
         break;
@@ -193,7 +208,8 @@ export function createEngine({
       for (const dim of DIMENSIONS) {
         let v = reported[dim] ?? 0;
         if (dim === 'timeMs') v = Math.max(v, elapsed);
-        settled[dim] = Math.min(v, hold.demand[dim]);
+        const held = hold.demand[dim];
+        settled[dim] = held === Infinity ? v : Math.min(v, held);
       }
       const commit = reserver.commit(hold.id, { actual: settled });
       ledger.append('usage', { step: step.id, index: i, usage: jsonSafeUsage(settled) });
@@ -231,6 +247,8 @@ export function createEngine({
       }
     }
 
+    // A trim verdict that could not be settled (e.g. the step ran but the
+    // hold was refused) still ends the run as capped.
     const diff = before ? workspace.diff(before) : null;
     const result = {
       reason,
